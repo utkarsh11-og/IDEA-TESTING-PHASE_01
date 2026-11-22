@@ -6,11 +6,25 @@ import "./App.css";
 function App() {
   const [greetMsg, setGreetMsg] = useState("");
   const [name, setName] = useState("");
+  const [tables, setTables] = useState<string[]>([]);
+  const [dbError, setDbError] = useState("");
+
 
   async function greet() {
     // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
     setGreetMsg(await invoke("greet", { name }));
   }
+
+  async function checkDatabase() {
+  try {
+    const result = await invoke<string[]>("get_database_tables");
+    setTables(result);
+    setDbError("");
+  } catch (error) {
+    setDbError(String(error));
+  }
+}
+
 
   return (
     <main className="container">
@@ -36,6 +50,26 @@ function App() {
           greet();
         }}
       >
+
+        <section>
+  <h2>IDEA Database Health</h2>
+
+  <button onClick={checkDatabase}>
+    Check Database
+  </button>
+
+  {dbError && <p>Database error: {dbError}</p>}
+
+  <ul>
+    {tables.map((table) => (
+      <li key={table}>{table}</li>
+    ))}
+  </ul>
+
+  {tables.length > 0 && (
+    <p>Database connected successfully!</p>
+  )}
+</section>
         <input
           id="greet-input"
           onChange={(e) => setName(e.currentTarget.value)}
@@ -45,6 +79,8 @@ function App() {
       </form>
       <p>{greetMsg}</p>
     </main>
+
+    
   );
 }
 
