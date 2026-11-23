@@ -14,6 +14,22 @@ interface Agent {
 }
 
 
+interface Task {
+  id: string;
+  title: string;
+  description: string | null;
+  task_type: string;
+  parent_task_id: string | null;
+  status: string;
+  assigned_agent_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+
+
+
+
 
 function App() {
   const [greetMsg, setGreetMsg] = useState("");
@@ -23,6 +39,14 @@ function App() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [taskColumns, setTaskColumns] = useState<string[]>([]);
   const [taskColumnsError, setTaskColumnsError] = useState("");
+  const [createdObjective, setCreatedObjective] = useState<Task | null>(null);
+  const [createdSubtask, setCreatedSubtask] = useState<Task | null>(null);
+  const [taskTitle, setTaskTitle] = useState("");
+  const [taskDescription, setTaskDescription] = useState("");
+  const [subtaskTitle, setSubtaskTitle] = useState("");
+  const [taskError, setTaskError] = useState("");
+
+
 
 
 
@@ -49,6 +73,54 @@ async function loadAgents() {
     console.error("Failed to load agents:", error);
   }
 }
+
+
+async function createObjective() {
+  try {
+    setTaskError("");
+
+    const result = await invoke<Task>("create_task", {
+      title: taskTitle,
+      description: taskDescription || null,
+      taskType: "objective",
+      parentTaskId: null,
+    });
+
+    setCreatedObjective(result);
+    setCreatedSubtask(null);
+
+    console.log("Objective created:", result);
+  } catch (error) {
+    setTaskError(String(error));
+  }
+}
+
+async function createSubtask() {
+  if (!createdObjective) {
+    setTaskError("Create an objective first.");
+    return;
+  }
+
+  try {
+    setTaskError("");
+
+    const result = await invoke<Task>("create_task", {
+      title: subtaskTitle,
+      description: null,
+      taskType: "subtask",
+      parentTaskId: createdObjective.id,
+    });
+
+    setCreatedSubtask(result);
+
+    console.log("Subtask created:", result);
+  } catch (error) {
+    setTaskError(String(error));
+  }
+}
+
+
+
 
 async function checkTaskColumns() {
   try {
@@ -144,6 +216,72 @@ async function checkTaskColumns() {
     <p>Task hierarchy migration verified successfully!</p>
   )}
 </section>
+
+
+<section>
+  <h2>IDEA Task Creation Test</h2>
+
+  <h3>Create Main Objective</h3>
+
+  <input
+    value={taskTitle}
+    onChange={(e) => setTaskTitle(e.currentTarget.value)}
+    placeholder="Enter objective title..."
+  />
+
+  <input
+    value={taskDescription}
+    onChange={(e) => setTaskDescription(e.currentTarget.value)}
+    placeholder="Enter objective description..."
+  />
+
+  <button onClick={createObjective}>
+    Create Objective
+  </button>
+
+  {createdObjective && (
+    <div>
+      <h3>Objective Created!</h3>
+      <p>ID: {createdObjective.id}</p>
+      <p>Title: {createdObjective.title}</p>
+      <p>Type: {createdObjective.task_type}</p>
+      <p>Status: {createdObjective.status}</p>
+    </div>
+  )}
+
+  <hr />
+
+  <h3>Create Subtask</h3>
+
+  <input
+    value={subtaskTitle}
+    onChange={(e) => setSubtaskTitle(e.currentTarget.value)}
+    placeholder="Enter subtask title..."
+  />
+
+  <button
+    onClick={createSubtask}
+    disabled={!createdObjective}
+  >
+    Create Subtask
+  </button>
+
+  {createdSubtask && (
+    <div>
+      <h3>Subtask Created!</h3>
+      <p>ID: {createdSubtask.id}</p>
+      <p>Title: {createdSubtask.title}</p>
+      <p>Type: {createdSubtask.task_type}</p>
+      <p>Parent ID: {createdSubtask.parent_task_id}</p>
+      <p>Status: {createdSubtask.status}</p>
+    </div>
+  )}
+
+  {taskError && (
+    <p style={{ color: "red" }}>{taskError}</p>
+  )}
+</section>
+
 
 
 
