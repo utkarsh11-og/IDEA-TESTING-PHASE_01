@@ -90,6 +90,126 @@ fn get_task_columns(
     Ok(columns)
 }
 
+
+#[derive(Serialize)]
+struct Task {
+    id: String,
+    title: String,
+    description: Option<String>,
+    task_type: String,
+    parent_task_id: Option<String>,
+    status: String,
+    assigned_agent_id: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[tauri::command]
+fn create_task(
+    title: String,
+    description: Option<String>,
+    task_type: String,
+    parent_task_id: Option<String>,
+    db: State<'_, Mutex<rusqlite::Connection>>,
+) -> Result<Task, String> {
+
+    // 1. Validate the title.
+    let title = title.trim();
+
+    if title.is_empty() {
+        return Err("Task title cannot be empty.".to_string());
+    }
+
+    // 2. Validate the task type.
+    if task_type != "objective" && task_type != "subtask" {
+        return Err("Invalid task type.".to_string());
+    }
+
+    // 3. Validate the parent relationship.
+    if task_type == "objective" && parent_task_id.is_some() {
+        return Err("An objective cannot have a parent task.".to_string());
+    }
+
+    if task_type == "subtask" && parent_task_id.is_none() {
+        return Err("A subtask must have a parent objective.".to_string());
+    }
+
+    // 4. Access the database.
+    let connection = db.lock().map_err(|e| e.to_string())?;
+
+    // 5. Verify that the parent exists and is an objective.
+    if let Some(parent_id) = &parent_task_id {
+        let parent_is_valid: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tasks
+                    WHERE id = ?1 AND task_type = 'objective'
+                )",
+                [parent_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        if !parent_is_valid {
+            return Err(
+                "Parent task does not exist or is not an objective.".to_string()
+            );
+        }
+    }
+
+    // 6. Generate a unique task ID.
+    let task_id: String = connection
+        .query_row(
+            "SELECT lower(hex(randomblob(16)))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+
+    // 7. Insert the task into SQLite.
+    connection
+        .execute(
+            "INSERT INTO tasks
+            (id, title, description, task_type, parent_task_id)
+            VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                task_id,
+                title,
+                description,
+                task_type,
+                parent_task_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+    // 8. Retrieve and return the newly created task.
+    let task = connection
+        .query_row(
+            "SELECT id, title, description, task_type,
+                    parent_task_id, status, assigned_agent_id,
+                    created_at, updated_at
+             FROM tasks WHERE id = ?1",
+            [&task_id],
+            |row| {
+                Ok(Task {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    task_type: row.get(3)?,
+                    parent_task_id: row.get(4)?,
+                    status: row.get(5)?,
+                    assigned_agent_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(task)
+}
+
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -120,7 +240,8 @@ pub fn run() {
             greet,
             get_database_tables,
             get_agents,
-            get_task_columns
+            get_task_columns,
+            create_task
         ])
 
         .run(tauri::generate_context!())
