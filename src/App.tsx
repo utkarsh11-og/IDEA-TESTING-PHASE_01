@@ -47,6 +47,9 @@ function App() {
   const [taskError, setTaskError] = useState("");
   const [tasks, setTasks] = useState<Task[]>([]);
   const [tasksError, setTasksError] = useState("");
+  const [selectedAgents, setSelectedAgents] = useState<Record<string, string>>({});
+  const [assignmentError, setAssignmentError] = useState("");
+  const [assignmentMessage, setAssignmentMessage] = useState("");
 
 
 
@@ -135,6 +138,45 @@ async function loadTasks() {
     setTasksError(String(error));
   }
 }
+
+
+
+async function assignTask(taskId: string) {
+  const agentId = selectedAgents[taskId];
+
+  if (!agentId) {
+    setAssignmentError("Please select an agent first.");
+    setAssignmentMessage("");
+    return;
+  }
+
+  try {
+    setAssignmentError("");
+    setAssignmentMessage("");
+
+    const updatedTask = await invoke<Task>("assign_task", {
+      taskId,
+      agentId,
+    });
+
+    setTasks((currentTasks) =>
+      currentTasks.map((task) =>
+        task.id === updatedTask.id ? updatedTask : task
+      )
+    );
+
+    const agentName =
+      agents.find((agent) => agent.id === agentId)?.name ?? agentId;
+
+    setAssignmentMessage(
+      `Task "${updatedTask.title}" successfully assigned to ${agentName}.`
+    );
+  } catch (error) {
+    setAssignmentError(String(error));
+  }
+}
+
+
 
 
 
@@ -314,21 +356,70 @@ async function checkTaskColumns() {
     </p>
   )}
 
-  {tasks.map((task) => (
-    <div key={task.id}>
-      <h3>{task.title}</h3>
 
-      <p>ID: {task.id}</p>
-      <p>Type: {task.task_type}</p>
-      <p>Status: {task.status}</p>
+{tasks.map((task) => (
+  <div key={task.id}>
+    <h3>{task.title}</h3>
 
-      <p>
-        Parent ID: {task.parent_task_id ?? "None"}
-      </p>
+    <p>ID: {task.id}</p>
+    <p>Type: {task.task_type}</p>
+    <p>Status: {task.status}</p>
 
-      <hr />
-    </div>
-  ))}
+    <p>
+      Parent ID: {task.parent_task_id ?? "None"}
+    </p>
+
+    <p>
+      Assigned Agent: {
+        agents.find(
+          (agent) => agent.id === task.assigned_agent_id
+        )?.name ?? task.assigned_agent_id ?? "Unassigned"
+      }
+    </p>
+
+    {task.task_type === "subtask" && (
+      <div>
+        <h4>Assign Subtask</h4>
+
+        
+<select
+  value={selectedAgents[task.id] ?? ""}
+  onChange={(e) => {
+    const selectedAgentId = e.target.value;
+
+    setSelectedAgents((current) => ({
+      ...current,
+      [task.id]: selectedAgentId,
+    }));
+  }}
+>
+  <option value="">Select an agent</option>
+
+  {agents
+    .filter((agent) => agent.status === "active")
+    .map((agent) => (
+      <option key={agent.id} value={agent.id}>
+        {agent.name} — {agent.role}
+      </option>
+    ))}
+</select>
+
+
+        <button
+          onClick={() => assignTask(task.id)}
+          disabled={
+            !["created", "analyzed", "assigned"].includes(task.status)
+          }
+        >
+          Assign Agent
+        </button>
+      </div>
+    )}
+
+    <hr />
+  </div>
+))}
+
 
   <p>Total tasks: {tasks.length}</p>
 </section>

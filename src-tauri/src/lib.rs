@@ -1,6 +1,6 @@
 
 mod database;
-
+use rusqlite::Connection;
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::Manager;
@@ -253,6 +253,93 @@ fn get_tasks(
 }
 
 
+
+
+#[tauri::command]
+fn assign_task(
+    task_id: String,
+    agent_id: String,
+    db: State<Mutex<Connection>>,
+) -> Result<Task, String> {
+    let conn = db
+        .lock()
+        .map_err(|error| format!("Database lock error: {error}"))?;
+
+    // 1. Check that the task exists and retrieve its type and status.
+    let (task_type, task_status): (String, String) = conn
+        .query_row(
+            "SELECT task_type, status FROM tasks WHERE id = ?1",
+            [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("Could not find task: {error}"))?;
+
+    // 2. Only subtasks can be assigned to agents.
+    if task_type != "subtask" {
+        return Err("Only subtasks can be assigned to agents.".to_string());
+    }
+
+    // 3. Only tasks that have not started execution can be assigned.
+    if !["created", "analyzed", "assigned"].contains(&task_status.as_str()) {
+        return Err(format!(
+            "This task cannot be assigned because its status is '{task_status}'."
+        ));
+    }
+
+    // 4. Check that the selected agent exists and is active.
+    let agent_status: String = conn
+        .query_row(
+            "SELECT status FROM agents WHERE id = ?1",
+            [&agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not find agent: {error}"))?;
+
+    if agent_status != "active" {
+        return Err("The selected agent is not active.".to_string());
+    }
+
+    // 5. Save the assignment and update the task status.
+    conn.execute(
+        "UPDATE tasks
+         SET assigned_agent_id = ?1,
+             status = 'assigned',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?2",
+        [&agent_id, &task_id],
+    )
+    .map_err(|error| format!("Failed to assign task: {error}"))?;
+
+    // 6. Return the updated task.
+    let updated_task = conn
+        .query_row(
+            "SELECT id, title, description, task_type, parent_task_id,
+                    status, assigned_agent_id, created_at, updated_at
+             FROM tasks
+             WHERE id = ?1",
+            [&task_id],
+            |row| {
+                Ok(Task {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    task_type: row.get(3)?,
+                    parent_task_id: row.get(4)?,
+                    status: row.get(5)?,
+                    assigned_agent_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| format!("Failed to retrieve updated task: {error}"))?;
+
+    Ok(updated_task)
+}
+
+
+
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -285,7 +372,8 @@ pub fn run() {
             get_agents,
             get_task_columns,
             create_task,
-            get_tasks
+            get_tasks,
+            assign_task
         ])
 
         .run(tauri::generate_context!())
