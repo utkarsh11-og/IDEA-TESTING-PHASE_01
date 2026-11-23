@@ -210,6 +210,49 @@ fn create_task(
 }
 
 
+#[tauri::command]
+fn get_tasks(
+    db: State<'_, Mutex<rusqlite::Connection>>,
+) -> Result<Vec<Task>, String> {
+
+    // 1. Access the database.
+    let connection = db.lock().map_err(|e| e.to_string())?;
+
+    // 2. Prepare the task retrieval query.
+    let mut statement = connection
+        .prepare(
+            "SELECT id, title, description, task_type,
+                    parent_task_id, status, assigned_agent_id,
+                    created_at, updated_at
+             FROM tasks
+             ORDER BY created_at ASC, id ASC"
+        )
+        .map_err(|e| e.to_string())?;
+
+    // 3. Retrieve all task records.
+    let tasks = statement
+        .query_map([], |row| {
+            Ok(Task {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(2)?,
+                task_type: row.get(3)?,
+                parent_task_id: row.get(4)?,
+                status: row.get(5)?,
+                assigned_agent_id: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<Task>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    // 4. Return the retrieved tasks.
+    Ok(tasks)
+}
+
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -241,7 +284,8 @@ pub fn run() {
             get_database_tables,
             get_agents,
             get_task_columns,
-            create_task
+            create_task,
+            get_tasks
         ])
 
         .run(tauri::generate_context!())

@@ -45,6 +45,9 @@ function App() {
   const [taskDescription, setTaskDescription] = useState("");
   const [subtaskTitle, setSubtaskTitle] = useState("");
   const [taskError, setTaskError] = useState("");
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasksError, setTasksError] = useState("");
+
 
 
 
@@ -116,6 +119,20 @@ async function createSubtask() {
     console.log("Subtask created:", result);
   } catch (error) {
     setTaskError(String(error));
+  }
+}
+
+
+async function loadTasks() {
+  try {
+    setTasksError("");
+
+    const result = await invoke<Task[]>("get_tasks");
+
+    setTasks(result);
+
+  } catch (error) {
+    setTasksError(String(error));
   }
 }
 
@@ -280,6 +297,40 @@ async function checkTaskColumns() {
   {taskError && (
     <p style={{ color: "red" }}>{taskError}</p>
   )}
+</section>
+
+
+
+  <section>
+  <h2>IDEA Task Registry</h2>
+
+  <button onClick={loadTasks}>
+    Load Stored Tasks
+  </button>
+
+  {tasksError && (
+    <p style={{ color: "red" }}>
+      {tasksError}
+    </p>
+  )}
+
+  {tasks.map((task) => (
+    <div key={task.id}>
+      <h3>{task.title}</h3>
+
+      <p>ID: {task.id}</p>
+      <p>Type: {task.task_type}</p>
+      <p>Status: {task.status}</p>
+
+      <p>
+        Parent ID: {task.parent_task_id ?? "None"}
+      </p>
+
+      <hr />
+    </div>
+  ))}
+
+  <p>Total tasks: {tasks.length}</p>
 </section>
 
 
