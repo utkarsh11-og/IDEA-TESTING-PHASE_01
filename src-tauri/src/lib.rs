@@ -1,9 +1,10 @@
 
 mod database;
-use tauri::State;
+
+use serde::Serialize;
 use std::sync::Mutex;
 use tauri::Manager;
-
+use tauri::State;
 
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -36,7 +37,58 @@ fn get_database_tables(
     Ok(tables)
 }
 
+#[derive(Serialize)]
+struct Agent {
+    id: String,
+    name: String,
+    role: String,
+    status: String,
+}
 
+#[tauri::command]
+fn get_agents(
+    db: State<'_, Mutex<rusqlite::Connection>>,
+) -> Result<Vec<Agent>, String> {
+    let connection = db.lock().map_err(|e| e.to_string())?;
+
+    let mut statement = connection
+        .prepare("SELECT id, name, role, status FROM agents ORDER BY name")
+        .map_err(|e| e.to_string())?;
+
+    let agents = statement
+        .query_map([], |row| {
+            Ok(Agent {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                role: row.get(2)?,
+                status: row.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<Agent>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(agents)
+}
+
+#[tauri::command]
+fn get_task_columns(
+    db: State<'_, Mutex<rusqlite::Connection>>,
+) -> Result<Vec<String>, String> {
+    let connection = db.lock().map_err(|e| e.to_string())?;
+
+    let mut statement = connection
+        .prepare("PRAGMA table_info(tasks)")
+        .map_err(|e| e.to_string())?;
+
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(columns)
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -64,9 +116,13 @@ pub fn run() {
             Ok(())
         })
 
-        .invoke_handler(tauri::generate_handler![greet,get_database_tables])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            get_database_tables,
+            get_agents,
+            get_task_columns
+        ])
 
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
-

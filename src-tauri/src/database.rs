@@ -140,6 +140,64 @@ pub fn init_db(
         "
     )?;
 
+
+    // Register IDEA's initial agents.
+    conn.execute(
+        "INSERT OR IGNORE INTO agents (id, name, role)
+        VALUES (?1, ?2, ?3)",
+        ("atlas", "Atlas", "Planning and Research"),
+    )?;
+
+    conn.execute(
+        "INSERT OR IGNORE INTO agents (id, name, role)
+        VALUES (?1, ?2, ?3)",
+        ("forge", "Forge", "Development and Implementation"),
+    )?;
+
+    conn.execute(
+        "INSERT OR IGNORE INTO agents (id, name, role)
+         VALUES (?1, ?2, ?3)",
+        ("sentinel", "Sentinel", "Quality Assurance and Verification"),
+    )?;
+
+
+    // Add task hierarchy support to existing databases.
+    // Check whether the new columns already exist.
+
+    let mut task_columns = conn.prepare(
+        "PRAGMA table_info(tasks)"
+    )?;
+
+    let existing_columns = task_columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<String>, _>>()?;
+
+    drop(task_columns);
+
+    // Identify whether a task is an objective or a subtask.
+    if !existing_columns.iter().any(|column| column == "task_type") {
+        conn.execute_batch(
+            "ALTER TABLE tasks
+             ADD COLUMN task_type TEXT NOT NULL DEFAULT 'objective'
+             CHECK(task_type IN ('objective', 'subtask'));"
+        )?;
+    }
+
+    // Link subtasks to their parent objective.
+    if !existing_columns.iter().any(|column| column == "parent_task_id") {
+        conn.execute_batch(
+            "ALTER TABLE tasks
+             ADD COLUMN parent_task_id TEXT
+             REFERENCES tasks(id);"
+        )?;
+    }
+
+    // Improve retrieval of subtasks belonging to an objective.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_parent
+         ON tasks(parent_task_id);"
+    )?;
+
+
     Ok(conn)
 }
-
