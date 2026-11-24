@@ -26,6 +26,12 @@ interface Task {
   updated_at: string;
 }
 
+interface TaskDependency {
+  task_id: string;
+  depends_on_task_id: string;
+}
+
+
 
 
 
@@ -50,6 +56,10 @@ function App() {
   const [selectedAgents, setSelectedAgents] = useState<Record<string, string>>({});
   const [assignmentError, setAssignmentError] = useState("");
   const [assignmentMessage, setAssignmentMessage] = useState("");
+  const [dependencies, setDependencies] = useState<TaskDependency[]>([]);
+  const [selectedDependencies, setSelectedDependencies] = useState<Record<string, string>>({});
+  const [dependencyError, setDependencyError] = useState("");
+  const [dependencyMessage, setDependencyMessage] = useState("");
 
 
 
@@ -175,6 +185,65 @@ async function assignTask(taskId: string) {
     setAssignmentError(String(error));
   }
 }
+
+
+
+
+async function loadDependencies() {
+  try {
+    setDependencyError("");
+
+    const result = await invoke<TaskDependency[]>(
+      "get_task_dependencies"
+    );
+
+    setDependencies(result);
+  } catch (error) {
+    setDependencyError(String(error));
+  }
+}
+
+async function addDependency(taskId: string) {
+  const prerequisiteId = selectedDependencies[taskId];
+
+  if (!prerequisiteId) {
+    setDependencyError("Please select a prerequisite task.");
+    setDependencyMessage("");
+    return;
+  }
+
+  try {
+    setDependencyError("");
+    setDependencyMessage("");
+
+    const result = await invoke<TaskDependency>(
+      "add_task_dependency",
+      {
+        taskId,
+        dependsOnTaskId: prerequisiteId,
+      }
+    );
+
+    setDependencies((current) => [...current, result]);
+
+    const prerequisiteName =
+      tasks.find((task) => task.id === prerequisiteId)?.title
+      ?? prerequisiteId;
+
+    setDependencyMessage(
+      `Dependency added: "${prerequisiteName}" must finish first.`
+    );
+
+    setSelectedDependencies((current) => ({
+      ...current,
+      [taskId]: "",
+    }));
+  } catch (error) {
+    setDependencyError(String(error));
+    setDependencyMessage("");
+  }
+}
+
 
 
 
@@ -350,11 +419,27 @@ async function checkTaskColumns() {
     Load Stored Tasks
   </button>
 
+  <button onClick={loadDependencies}>
+  Load Stored Dependencies
+  </button>
+
   {tasksError && (
     <p style={{ color: "red" }}>
       {tasksError}
     </p>
   )}
+
+  {dependencyError && (
+  <p style={{ color: "red" }}>
+    Dependency Error: {dependencyError}
+  </p>
+)}
+
+{dependencyMessage && (
+  <p style={{ color: "green" }}>
+    {dependencyMessage}
+  </p>
+)}
 
 
 {tasks.map((task) => (
@@ -415,6 +500,73 @@ async function checkTaskColumns() {
         </button>
       </div>
     )}
+
+
+
+{task.task_type === "subtask" && (
+  <div>
+    <h4>Task Dependencies</h4>
+
+    <p>This task must wait for:</p>
+
+    {dependencies
+      .filter((dependency) => dependency.task_id === task.id)
+      .map((dependency) => {
+        const prerequisite = tasks.find(
+          (item) => item.id === dependency.depends_on_task_id
+        );
+
+        return (
+          <p key={dependency.depends_on_task_id}>
+            • {prerequisite?.title ?? dependency.depends_on_task_id}
+          </p>
+        );
+      })}
+
+    {!dependencies.some(
+      (dependency) => dependency.task_id === task.id
+    ) && <p>No dependencies added.</p>}
+
+    <select
+      value={selectedDependencies[task.id] ?? ""}
+      onChange={(e) => {
+        const prerequisiteId = e.target.value;
+
+        setSelectedDependencies((current) => ({
+          ...current,
+          [task.id]: prerequisiteId,
+        }));
+      }}
+    >
+      <option value="">Select prerequisite task</option>
+
+      {tasks
+        .filter((candidate) =>
+          candidate.task_type === "subtask" &&
+          candidate.id !== task.id &&
+          candidate.parent_task_id === task.parent_task_id &&
+          !dependencies.some(
+            (dependency) =>
+              dependency.task_id === task.id &&
+              dependency.depends_on_task_id === candidate.id
+          )
+        )
+        .map((candidate) => (
+          <option key={candidate.id} value={candidate.id}>
+            {candidate.title}
+          </option>
+        ))}
+    </select>
+
+    <button
+      onClick={() => addDependency(task.id)}
+      disabled={!selectedDependencies[task.id]}
+    >
+      Add Dependency
+    </button>
+  </div>
+)}
+
 
     <hr />
   </div>

@@ -104,6 +104,16 @@ struct Task {
     updated_at: String,
 }
 
+
+#[derive(Serialize)]
+struct TaskDependency {
+    task_id: String,
+    depends_on_task_id: String,
+}
+
+
+
+
 #[tauri::command]
 fn create_task(
     title: String,
@@ -340,6 +350,128 @@ fn assign_task(
 
 
 
+#[tauri::command]
+fn add_task_dependency(
+    task_id: String,
+    depends_on_task_id: String,
+    db: State<Mutex<Connection>>,
+) -> Result<TaskDependency, String> {
+    let conn = db
+        .lock()
+        .map_err(|error| format!("Database lock error: {error}"))?;
+
+    // 1. A task cannot depend on itself.
+    if task_id == depends_on_task_id {
+        return Err("A task cannot depend on itself.".to_string());
+    }
+
+    // 2. Retrieve the task that will depend on another task.
+    let (task_type, parent_id): (String, Option<String>) = conn
+        .query_row(
+            "SELECT task_type, parent_task_id FROM tasks WHERE id = ?1",
+            [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("Dependent task not found: {error}"))?;
+
+    // 3. Retrieve the prerequisite task.
+    let (prerequisite_type, prerequisite_parent): (String, Option<String>) = conn
+        .query_row(
+            "SELECT task_type, parent_task_id FROM tasks WHERE id = ?1",
+            [&depends_on_task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("Prerequisite task not found: {error}"))?;
+
+    // 4. Only subtasks can have dependencies.
+    if task_type != "subtask" || prerequisite_type != "subtask" {
+        return Err("Dependencies can only be created between subtasks.".to_string());
+    }
+
+    // 5. Both subtasks must belong to the same objective.
+    if parent_id.is_none() || parent_id != prerequisite_parent {
+        return Err(
+            "Both subtasks must belong to the same objective.".to_string()
+        );
+    }
+
+    // 6. Prevent circular dependencies.
+    let creates_cycle: bool = conn
+        .query_row(
+            "WITH RECURSIVE dependency_chain(task_id) AS (
+                SELECT ?1
+                UNION
+                SELECT td.depends_on_task_id
+                FROM task_dependencies td
+                JOIN dependency_chain dc
+                  ON td.task_id = dc.task_id
+             )
+             SELECT EXISTS(
+                SELECT 1 FROM dependency_chain WHERE task_id = ?2
+             )",
+            rusqlite::params![depends_on_task_id, task_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Dependency validation failed: {error}"))?;
+
+    if creates_cycle {
+        return Err("This dependency would create a circular dependency.".to_string());
+    }
+
+    // 7. Save the dependency.
+    conn.execute(
+        "INSERT INTO task_dependencies (task_id, depends_on_task_id)
+         VALUES (?1, ?2)",
+        rusqlite::params![task_id, depends_on_task_id],
+    )
+    .map_err(|error| format!("Failed to create dependency: {error}"))?;
+
+    Ok(TaskDependency {
+        task_id,
+        depends_on_task_id,
+    })
+}
+
+
+
+
+#[tauri::command]
+fn get_task_dependencies(
+    db: State<Mutex<Connection>>,
+) -> Result<Vec<TaskDependency>, String> {
+    let conn = db
+        .lock()
+        .map_err(|error| format!("Database lock error: {error}"))?;
+
+    let mut statement = conn
+        .prepare(
+            "SELECT task_id, depends_on_task_id
+             FROM task_dependencies
+             ORDER BY task_id"
+        )
+        .map_err(|error| format!("Failed to prepare dependency query: {error}"))?;
+
+    let dependencies = statement
+        .query_map([], |row| {
+            Ok(TaskDependency {
+                task_id: row.get(0)?,
+                depends_on_task_id: row.get(1)?,
+            })
+        })
+        .map_err(|error| format!("Failed to retrieve dependencies: {error}"))?
+        .collect::<Result<Vec<TaskDependency>, _>>()
+        .map_err(|error| format!("Failed to read dependency records: {error}"))?;
+
+    Ok(dependencies)
+}
+
+
+
+
+
+
+
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -373,7 +505,9 @@ pub fn run() {
             get_task_columns,
             create_task,
             get_tasks,
-            assign_task
+            assign_task,
+            add_task_dependency,
+            get_task_dependencies
         ])
 
         .run(tauri::generate_context!())
