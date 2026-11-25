@@ -264,6 +264,121 @@ fn get_tasks(
 
 
 
+#[tauri::command]
+fn update_task_status(
+    task_id: String,
+    new_status: String,
+    db: State<'_, Mutex<Connection>>,
+) -> Result<Task, String> {
+    let conn = db
+        .lock()
+        .map_err(|error| format!("Database lock error: {error}"))?;
+
+    // 1. Retrieve the current task information.
+    let (current_status, task_type, assigned_agent_id): (
+        String,
+        String,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT status, task_type, assigned_agent_id
+             FROM tasks
+             WHERE id = ?1",
+            [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("Task not found: {error}"))?;
+
+    // 2. Validate the requested transition.
+    let allowed = match current_status.as_str() {
+        "created" => ["analyzed", "cancelled"].contains(&new_status.as_str()),
+        "analyzed" => ["assigned", "cancelled", "failed"].contains(&new_status.as_str()),
+        "assigned" => ["running", "cancelled", "failed"].contains(&new_status.as_str()),
+        "running" => ["verifying", "failed", "cancelled"].contains(&new_status.as_str()),
+        "verifying" => ["completed", "running", "failed"].contains(&new_status.as_str()),
+        "failed" => ["assigned", "cancelled"].contains(&new_status.as_str()),
+        "completed" | "cancelled" => false,
+        _ => false,
+    };
+
+    if !allowed {
+        return Err(format!(
+            "Invalid task status transition: {current_status} -> {new_status}"
+        ));
+    }
+
+    // 3. A subtask must have an assigned agent before execution.
+    if new_status == "running"
+        && task_type == "subtask"
+        && assigned_agent_id.is_none()
+    {
+        return Err("Cannot start an unassigned subtask.".to_string());
+    }
+
+    // 4. All prerequisite tasks must be completed before execution.
+    if new_status == "running" {
+        let incomplete_dependencies: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM task_dependencies td
+                 JOIN tasks prerequisite
+                   ON prerequisite.id = td.depends_on_task_id
+                 WHERE td.task_id = ?1
+                   AND prerequisite.status != 'completed'",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+
+        if incomplete_dependencies > 0 {
+            return Err(format!(
+                "Cannot start this task: {incomplete_dependencies} prerequisite task(s) are not completed."
+            ));
+        }
+    }
+
+    // 5. Update the status.
+    conn.execute(
+        "UPDATE tasks
+         SET status = ?1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?2",
+        rusqlite::params![new_status, task_id],
+    )
+    .map_err(|error| format!("Failed to update task status: {error}"))?;
+
+    // 6. Retrieve the updated task.
+    let updated_task = conn
+        .query_row(
+            "SELECT id, title, description, task_type, parent_task_id,
+                    status, assigned_agent_id, created_at, updated_at
+             FROM tasks
+             WHERE id = ?1",
+            [&task_id],
+            |row| {
+                Ok(Task {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    task_type: row.get(3)?,
+                    parent_task_id: row.get(4)?,
+                    status: row.get(5)?,
+                    assigned_agent_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| format!("Failed to retrieve updated task: {error}"))?;
+
+    Ok(updated_task)
+}
+
+
+
+
+
+
 
 #[tauri::command]
 fn assign_task(
@@ -505,6 +620,7 @@ pub fn run() {
             get_task_columns,
             create_task,
             get_tasks,
+            update_task_status,
             assign_task,
             add_task_dependency,
             get_task_dependencies

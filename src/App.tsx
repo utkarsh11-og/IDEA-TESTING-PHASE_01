@@ -33,7 +33,30 @@ interface TaskDependency {
 
 
 
+function getAllowedNextStatuses(status: string): string[] {
+  switch (status) {
+    case "created":
+      return ["analyzed", "cancelled"];
 
+    case "analyzed":
+      return ["assigned", "cancelled", "failed"];
+
+    case "assigned":
+      return ["running", "cancelled", "failed"];
+
+    case "running":
+      return ["verifying", "failed", "cancelled"];
+
+    case "verifying":
+      return ["completed", "running", "failed"];
+
+    case "failed":
+      return ["assigned", "cancelled"];
+
+    default:
+      return [];
+  }
+}
 
 
 
@@ -60,6 +83,9 @@ function App() {
   const [selectedDependencies, setSelectedDependencies] = useState<Record<string, string>>({});
   const [dependencyError, setDependencyError] = useState("");
   const [dependencyMessage, setDependencyMessage] = useState("");
+  const [selectedStatuses, setSelectedStatuses] = useState<Record<string, string>>({});
+  const [statusError, setStatusError] = useState("");
+  const [statusMessage, setStatusMessage] = useState("");
 
 
 
@@ -183,6 +209,47 @@ async function assignTask(taskId: string) {
     );
   } catch (error) {
     setAssignmentError(String(error));
+  }
+}
+
+
+
+
+async function updateTaskStatus(taskId: string) {
+  const newStatus = selectedStatuses[taskId];
+
+  if (!newStatus) {
+    setStatusError("Please select a status first.");
+    setStatusMessage("");
+    return;
+  }
+
+  try {
+    setStatusError("");
+    setStatusMessage("");
+
+    const updatedTask = await invoke<Task>("update_task_status", {
+      taskId,
+      newStatus,
+    });
+
+    setTasks((currentTasks) =>
+      currentTasks.map((task) =>
+        task.id === updatedTask.id ? updatedTask : task
+      )
+    );
+
+    setSelectedStatuses((current) => ({
+      ...current,
+      [taskId]: "",
+    }));
+
+    setStatusMessage(
+      `Task "${updatedTask.title}" status updated to ${updatedTask.status}.`
+    );
+  } catch (error) {
+    setStatusError(String(error));
+    setStatusMessage("");
   }
 }
 
@@ -441,6 +508,19 @@ async function checkTaskColumns() {
   </p>
 )}
 
+{statusError && (
+  <p style={{ color: "red" }}>
+    Status Error: {statusError}
+  </p>
+)}
+
+{statusMessage && (
+  <p style={{ color: "green" }}>
+    {statusMessage}
+  </p>
+)}
+
+
 
 {tasks.map((task) => (
   <div key={task.id}>
@@ -465,6 +545,40 @@ async function checkTaskColumns() {
     {task.task_type === "subtask" && (
       <div>
         <h4>Assign Subtask</h4>
+
+
+<div>
+  <h4>Task Status Management</h4>
+
+  <select
+    value={selectedStatuses[task.id] ?? ""}
+    onChange={(e) => {
+      const nextStatus = e.target.value;
+
+      setSelectedStatuses((current) => ({
+        ...current,
+        [task.id]: nextStatus,
+      }));
+    }}
+    disabled={getAllowedNextStatuses(task.status).length === 0}
+  >
+    <option value="">Select next status</option>
+
+    {getAllowedNextStatuses(task.status).map((status) => (
+      <option key={status} value={status}>
+        {status}
+      </option>
+    ))}
+  </select>
+
+  <button
+    onClick={() => updateTaskStatus(task.id)}
+    disabled={!selectedStatuses[task.id]}
+  >
+    Update Status
+  </button>
+</div>
+
 
         
 <select
