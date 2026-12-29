@@ -1,5 +1,6 @@
 
 mod database;
+mod providers;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::sync::Mutex;
