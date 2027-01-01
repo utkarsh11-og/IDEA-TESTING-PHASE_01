@@ -1,6 +1,19 @@
 mod database;
 mod providers;
 mod runtime;
+use std::path::Path;
+use providers::gemini::load_config;
+use runtime::executor::{
+    initialize_execution,
+    execute_prepared_task_with_config,
+    process_execution_result,
+    finalize_successful_execution,
+    finalize_failed_execution,
+};
+use runtime::artifacts::{
+    WrittenArtifact,
+    discard_written_artifacts,
+};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -302,6 +315,35 @@ fn update_task_status(
         _ => false,
     };
 
+
+
+    // Prevent manual changes while an execution is active.
+    let active_execution: bool = conn.query_row(
+        "SELECT EXISTS(
+        SELECT 1 FROM executions
+        WHERE task_id = ?1
+          AND status = 'running'
+    )",
+        [&task_id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+
+    if active_execution {
+        return Err(
+            "Cannot manually change a task during active execution."
+                .to_string()
+        );
+    }
+
+    // Subtasks must be started through the Agent Runtime.
+    if task_type == "subtask" && new_status == "running" {
+        return Err(
+            "Use the Agent Runtime to execute this subtask."
+                .to_string()
+        );
+    }
+
+
     if !allowed {
         return Err(format!(
             "Invalid task status transition: {current_status} -> {new_status}"
@@ -583,6 +625,196 @@ fn get_task_dependencies(
 
 
 
+#[derive(Serialize)]
+struct AgentTaskExecutionOutput {
+    execution_id: String,
+    task_id: String,
+    agent_id: String,
+    model_id: String,
+    summary: String,
+    artifact_ids: Vec<String>,
+    recommendations: Vec<String>,
+    task_status: String,
+}
+
+
+/// Persist an execution failure and discard unsuccessful artifacts.
+fn record_runtime_failure(
+    db: &Mutex<Connection>,
+    execution_id: &str,
+    workspace: &Path,
+    error_message: &str,
+    artifacts: &[WrittenArtifact],
+) -> String {
+
+    // Persist the failure before removing physical files.
+    let persistence_result = match db.lock() {
+        Ok(mut connection) => finalize_failed_execution(
+            &mut connection,
+            execution_id,
+            error_message,
+        ),
+
+        Err(_) => Err(
+            "Database lock unavailable".to_string()
+        ),
+    };
+
+    if let Err(error) = persistence_result {
+        return format!(
+            "Execution {execution_id} requires recovery: \
+             {error_message}; persistence error: {error}"
+        );
+    }
+
+    // The database lock has now been released.
+    if let Err(error) = discard_written_artifacts(
+        workspace,
+        execution_id,
+        artifacts,
+    ) {
+        return format!(
+            "Execution {execution_id} failed: \
+             {error_message}; cleanup error: {error}"
+        );
+    }
+
+    format!(
+        "Execution {execution_id} failed: {error_message}"
+    )
+}
+
+
+#[tauri::command]
+async fn execute_agent_task(
+    task_id: String,
+    app: tauri::AppHandle,
+    db: State<'_, Mutex<Connection>>,
+) -> Result<AgentTaskExecutionOutput, String> {
+
+    // 1. Load provider configuration.
+    let config = load_config()?;
+
+    // 2. Determine the application-controlled artifact workspace.
+    let workspace = app.path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("artifacts");
+
+    if !workspace.is_absolute() {
+        return Err("Invalid artifact workspace".to_string());
+    }
+
+    // 3. Initialize the execution inside a short database lock.
+    let (execution_id, prepared) = {
+        let mut connection = db.lock()
+            .map_err(|_| {
+                "Database lock unavailable".to_string()
+            })?;
+
+        initialize_execution(
+            &mut connection,
+            &task_id,
+            config.model_id(),
+        )?
+    };
+
+    // Database lock released before the asynchronous API request.
+
+    // 4. Execute the assigned agent.
+    let result = match execute_prepared_task_with_config(
+        prepared,
+        &config,
+    ).await {
+
+        Ok(result) => result,
+
+        Err(error) => {
+            return Err(record_runtime_failure(
+                db.inner(),
+                &execution_id,
+                &workspace,
+                &error,
+                &[],
+            ));
+        }
+    };
+
+    // 5. Process the structured response and generate artifacts.
+    let processed = match process_execution_result(
+        &result,
+        &workspace,
+        &execution_id,
+    ) {
+
+        Ok(processed) => processed,
+
+        Err(_) => {
+            return Err(record_runtime_failure(
+                db.inner(),
+                &execution_id,
+                &workspace,
+                "Agent response processing failed",
+                &[],
+            ));
+        }
+    };
+
+    // 6. Handle unresolved blockers.
+    if !processed.response.blockers.is_empty() {
+        return Err(record_runtime_failure(
+            db.inner(),
+            &execution_id,
+            &workspace,
+            "Agent reported unresolved blockers",
+            &processed.artifacts,
+        ));
+    }
+
+    // 7. Atomically finalize successful execution.
+    let finalization = {
+        match db.lock() {
+            Ok(mut connection) => finalize_successful_execution(
+                &mut connection,
+                &execution_id,
+                &result,
+                &processed,
+            ),
+
+            Err(_) => Err(
+                "Database lock unavailable".to_string()
+            ),
+        }
+    };
+
+    // The finalization database lock has been released.
+
+    let artifact_ids = match finalization {
+        Ok(ids) => ids,
+
+        Err(_) => {
+            return Err(record_runtime_failure(
+                db.inner(),
+                &execution_id,
+                &workspace,
+                "Execution finalization failed",
+                &processed.artifacts,
+            ));
+        }
+    };
+
+    // 8. Return the completed execution result.
+    Ok(AgentTaskExecutionOutput {
+        execution_id,
+        task_id: result.task_id,
+        agent_id: result.agent_id,
+        model_id: result.response.model_id,
+        summary: processed.response.summary,
+        artifact_ids,
+        recommendations: processed.response.recommendations,
+        task_status: "verifying".to_string(),
+    })
+}
 
 
 
@@ -624,7 +856,8 @@ pub fn run() {
             update_task_status,
             assign_task,
             add_task_dependency,
-            get_task_dependencies
+            get_task_dependencies,
+            execute_agent_task,
         ])
 
         .run(tauri::generate_context!())

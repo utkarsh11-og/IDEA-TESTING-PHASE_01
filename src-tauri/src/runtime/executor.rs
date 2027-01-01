@@ -1,3 +1,11 @@
+use rusqlite::TransactionBehavior;
+use super::persistence::{
+    create_execution_record,
+    complete_execution_record,
+    register_artifacts,
+    fail_execution_record,
+};
+
 use std::path::Path;
 
 use super::response::{
@@ -20,7 +28,9 @@ use super::context::{
 use super::instructions::build_agent_instructions;
 
 use crate::providers::gemini::{
-    generate_content,
+    generate_content_with_config,
+    load_config,
+    GeminiConfig,
     GeminiResponse,
 };
 
@@ -60,23 +70,106 @@ pub fn prepare_task(
     })
 }
 
+
+/// Atomically prepare a task and initialize its execution.
+pub fn initialize_execution(
+    connection: &mut Connection,
+    task_id: &str,
+    model_id: &str,
+) -> Result<(String, PreparedTask), String> {
+
+    // 1. Begin a database transaction.
+    let transaction = connection
+        .transaction_with_behavior(
+            TransactionBehavior::Immediate
+        )
+        .map_err(|error| {
+            format!("Failed to start execution transaction: {error}")
+        })?;
+
+    // 2. Prepare task context and instructions.
+    // This also validates prerequisite completion.
+    let prepared = prepare_task(
+        &transaction,
+        task_id,
+    )?;
+
+    // 3. Create the execution record.
+    let execution_id = create_execution_record(
+        &transaction,
+        task_id,
+        &prepared.context.agent_id,
+        "gemini",
+        model_id,
+    )?;
+
+    // 4. Transition the task to running.
+    let affected = transaction
+        .execute(
+            "UPDATE tasks
+             SET status = 'running',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1
+               AND assigned_agent_id = ?2
+               AND status = 'assigned'",
+            rusqlite::params![
+                task_id,
+                prepared.context.agent_id
+            ],
+        )
+        .map_err(|error| {
+            format!("Failed to start task: {error}")
+        })?;
+
+    if affected != 1 {
+        return Err(
+            "Task could not transition to running.".to_string()
+        );
+    }
+
+    // 5. Commit both database changes together.
+    transaction.commit()
+        .map_err(|error| {
+            format!("Execution initialization failed: {error}")
+        })?;
+
+    Ok((execution_id, prepared))
+}
+
 // Stage 2: Execute the prepared task through Gemini.
+
+/// Execute a prepared task using automatically loaded configuration.
 pub async fn execute_prepared_task(
     prepared: PreparedTask,
 ) -> Result<AgentExecutionResult, String> {
 
-    let response = generate_content(
-        &prepared.instructions
+    let config = load_config()?;
+
+    execute_prepared_task_with_config(
+        prepared,
+        &config,
+    ).await
+}
+
+/// Execute a prepared task using shared provider configuration.
+pub async fn execute_prepared_task_with_config(
+    prepared: PreparedTask,
+    config: &GeminiConfig,
+) -> Result<AgentExecutionResult, String> {
+
+    let response = generate_content_with_config(
+        &prepared.instructions,
+        config,
     )
-    .await
-    .map_err(|error| {
-        format!(
-            "Agent '{}' failed to execute task '{}': {}",
-            prepared.context.agent_name,
-            prepared.context.task_id,
-            error
-        )
-    })?;
+        .await
+        .map_err(|error| {
+            format!(
+                "Agent '{}' failed to execute task '{}': {}",
+                prepared.context.agent_name,
+                prepared.context.task_id,
+                error
+            )
+        })?;
 
     Ok(AgentExecutionResult {
         task_id: prepared.context.task_id,
@@ -85,6 +178,7 @@ pub async fn execute_prepared_task(
         response,
     })
 }
+
 
 #[derive(Debug)]
 pub struct ProcessedAgentResult {
@@ -118,6 +212,146 @@ pub fn process_execution_result(
 }
 
 
+/// Atomically finalize a successful agent execution.
+pub fn finalize_successful_execution(
+    connection: &mut Connection,
+    execution_id: &str,
+    result: &AgentExecutionResult,
+    processed: &ProcessedAgentResult,
+) -> Result<Vec<String>, String> {
+
+    // 1. Do not finalize blocked work as successful.
+    if !processed.response.blockers.is_empty() {
+        return Err(
+            "Agent reported unresolved blockers.".to_string()
+        );
+    }
+
+    // 2. Begin the database transaction.
+    let transaction = connection
+        .transaction_with_behavior(
+            TransactionBehavior::Immediate
+        )
+        .map_err(|error| {
+            format!("Failed to start finalization: {error}")
+        })?;
+
+    // 3. Register generated artifact metadata.
+    let artifact_ids = register_artifacts(
+        &transaction,
+        execution_id,
+        &processed.artifacts,
+    )?;
+
+    // 4. Persist successful execution metrics.
+    complete_execution_record(
+        &transaction,
+        execution_id,
+        result,
+    )?;
+
+    // 5. Transition the task to verification.
+    let affected = transaction
+        .execute(
+            "UPDATE tasks
+             SET status = 'verifying',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1
+               AND assigned_agent_id = ?2
+               AND status = 'running'",
+            rusqlite::params![
+                result.task_id,
+                result.agent_id
+            ],
+        )
+        .map_err(|error| {
+            format!("Task status update failed: {error}")
+        })?;
+
+    if affected != 1 {
+        return Err(
+            "Task could not transition to verifying.".to_string()
+        );
+    }
+
+    // 6. Commit all database changes together.
+    transaction.commit()
+        .map_err(|error| {
+            format!("Execution finalization failed: {error}")
+        })?;
+
+    Ok(artifact_ids)
+}
+
+
+
+
+/// Atomically finalize a failed agent execution.
+pub fn finalize_failed_execution(
+    connection: &mut Connection,
+    execution_id: &str,
+    error_message: &str,
+) -> Result<(), String> {
+
+    // 1. Begin the database transaction.
+    let transaction = connection
+        .transaction_with_behavior(
+            TransactionBehavior::Immediate
+        )
+        .map_err(|error| {
+            format!("Failed to start failure transaction: {error}")
+        })?;
+
+    // 2. Retrieve the task and agent associated with the execution.
+    let (task_id, agent_id): (String, String) = transaction
+        .query_row(
+            "SELECT task_id, agent_id
+             FROM executions
+             WHERE id = ?1
+               AND status = 'running'",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| {
+            format!("Active execution not found: {error}")
+        })?;
+
+    // 3. Record the execution failure.
+    fail_execution_record(
+        &transaction,
+        execution_id,
+        error_message,
+    )?;
+
+    // 4. Update the associated task.
+    let affected = transaction
+        .execute(
+            "UPDATE tasks
+             SET status = 'failed',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1
+               AND assigned_agent_id = ?2
+               AND status = 'running'",
+            rusqlite::params![task_id, agent_id],
+        )
+        .map_err(|error| {
+            format!("Failed to update task status: {error}")
+        })?;
+
+    if affected != 1 {
+        return Err(
+            "Task could not transition to failed.".to_string()
+        );
+    }
+
+    // 5. Commit both status changes.
+    transaction.commit()
+        .map_err(|error| {
+            format!("Failure finalization failed: {error}")
+        })?;
+
+    Ok(())
+}
 
 
 
@@ -284,4 +518,420 @@ mod tests {
         println!("PASS: Integrated result processing verified");
 
     }
+
+    #[test]
+    fn execution_initialization_test() {
+        let mut conn = database::init_db(Path::new(":memory:"))
+            .expect("Database initialization failed");
+
+        // 1. Create an objective with two dependent tasks.
+        conn.execute_batch(
+            "INSERT INTO tasks (id, title, task_type)
+         VALUES ('OBJ-001', 'Develop Calculator', 'objective');
+
+         INSERT INTO tasks (
+             id, title, task_type, parent_task_id,
+             assigned_agent_id, status
+         )
+         VALUES (
+             'TASK-001', 'Prepare Requirements', 'subtask',
+             'OBJ-001', 'atlas', 'assigned'
+         );
+
+         INSERT INTO tasks (
+             id, title, task_type, parent_task_id,
+             assigned_agent_id, status
+         )
+         VALUES (
+             'TASK-002', 'Implement Calculator', 'subtask',
+             'OBJ-001', 'forge', 'assigned'
+         );
+
+         INSERT INTO task_dependencies (
+             task_id, depends_on_task_id
+         )
+         VALUES ('TASK-002', 'TASK-001');"
+        ).unwrap();
+
+        // 2. Reject execution with incomplete prerequisites.
+        assert!(initialize_execution(
+            &mut conn,
+            "TASK-002",
+            "test-model",
+        ).is_err());
+
+        // 3. Verify that no execution record was created.
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM executions",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(count, 0);
+
+        let blocked_status: String = conn.query_row(
+            "SELECT status FROM tasks WHERE id = 'TASK-002'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(blocked_status, "assigned");
+
+        // 4. Simulate prerequisite completion.
+        conn.execute(
+            "UPDATE tasks
+         SET status = 'completed'
+         WHERE id = 'TASK-001'",
+            [],
+        ).unwrap();
+
+        // 5. Initialize the dependent execution.
+        let (execution_id, prepared) = initialize_execution(
+            &mut conn,
+            "TASK-002",
+            "test-model",
+        ).expect("Execution initialization failed");
+
+        // 6. Verify task status.
+        let task_status: String = conn.query_row(
+            "SELECT status FROM tasks WHERE id = 'TASK-002'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        // 7. Verify execution status.
+        let execution_status: String = conn.query_row(
+            "SELECT status FROM executions WHERE id = ?1",
+            [&execution_id],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(task_status, "running");
+        assert_eq!(execution_status, "running");
+        assert_eq!(prepared.context.agent_id, "forge");
+        assert_eq!(prepared.context.task_id, "TASK-002");
+
+        // 8. Prevent duplicate initialization.
+        assert!(initialize_execution(
+            &mut conn,
+            "TASK-002",
+            "test-model",
+        ).is_err());
+
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM executions",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(count, 1);
+
+        println!("\n===== EXECUTION INITIALIZATION TEST =====");
+        println!("Execution ID: {}", execution_id);
+        println!("Task status: {}", task_status);
+        println!("Execution status: {}", execution_status);
+
+        println!("\nPASS: Incomplete prerequisite rejected");
+        println!("PASS: Database unchanged after rejection");
+        println!("PASS: Execution initialized");
+        println!("PASS: Task and execution statuses synchronized");
+        println!("PASS: Duplicate initialization rejected");
+    }
+
+
+    #[test]
+    fn execution_finalization_test() {
+        use serde_json::json;
+
+        let mut conn = database::init_db(Path::new(":memory:"))
+            .expect("Database initialization failed");
+
+        // 1. Prepare the objective and subtask.
+        conn.execute_batch(
+            "INSERT INTO tasks (id, title, task_type)
+         VALUES ('OBJ-001', 'Develop Calculator', 'objective');
+
+         INSERT INTO tasks (
+             id, title, task_type, parent_task_id,
+             assigned_agent_id, status
+         )
+         VALUES (
+             'TASK-001', 'Implement Calculator', 'subtask',
+             'OBJ-001', 'forge', 'assigned'
+         );"
+        ).unwrap();
+
+        // 2. Initialize the execution.
+        let (execution_id, _) = initialize_execution(
+            &mut conn,
+            "TASK-001",
+            "test-model",
+        ).expect("Execution initialization failed");
+
+        // 3. Simulate a successful Gemini response.
+        let result = AgentExecutionResult {
+            task_id: "TASK-001".to_string(),
+            agent_id: "forge".to_string(),
+            agent_name: "Forge".to_string(),
+
+            response: GeminiResponse {
+                text: json!({
+                "summary": "Calculator implemented",
+                "artifacts": [{
+                    "filename": "calculator.py",
+                    "content": "def add(a, b):\n    return a + b\n"
+                }],
+                "blockers": [],
+                "recommendations": []
+            }).to_string(),
+
+                model_id: "test-model".to_string(),
+                input_tokens: Some(400),
+                output_tokens: Some(100),
+                thinking_tokens: Some(50),
+                latency_ms: 1500,
+            },
+        };
+
+        // 4. Process the response.
+        let workspace = tempfile::tempdir().unwrap();
+
+        let processed = process_execution_result(
+            &result,
+            workspace.path(),
+            &execution_id,
+        ).expect("Response processing failed");
+
+        // 5. Simulate a task status update failure.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_finalization
+         BEFORE UPDATE OF status ON tasks
+         WHEN NEW.status = 'verifying'
+         BEGIN
+             SELECT RAISE(
+                 ABORT,
+                 'Simulated finalization failure'
+             );
+         END;"
+        ).unwrap();
+
+        assert!(finalize_successful_execution(
+            &mut conn,
+            &execution_id,
+            &result,
+            &processed,
+        ).is_err());
+
+        // 6. Verify complete database rollback.
+        let artifact_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM artifacts",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(artifact_count, 0);
+
+        let execution_status: String = conn.query_row(
+            "SELECT status FROM executions WHERE id = ?1",
+            [&execution_id],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(execution_status, "running");
+
+        println!("PASS: Failed finalization rolled back");
+
+        // 7. Remove the simulated failure.
+        conn.execute_batch(
+            "DROP TRIGGER reject_finalization;"
+        ).unwrap();
+
+        // 8. Finalize successfully.
+        let artifact_ids = finalize_successful_execution(
+            &mut conn,
+            &execution_id,
+            &result,
+            &processed,
+        ).expect("Execution finalization failed");
+
+        assert_eq!(artifact_ids.len(), 1);
+
+        // 9. Verify the final execution status.
+        let execution_status: String = conn.query_row(
+            "SELECT status FROM executions WHERE id = ?1",
+            [&execution_id],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(execution_status, "completed");
+
+        // 10. Verify the final task status.
+        let task_status: String = conn.query_row(
+            "SELECT status FROM tasks WHERE id = 'TASK-001'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(task_status, "verifying");
+
+        // 11. Verify artifact registration.
+        let artifact_status: String = conn.query_row(
+            "SELECT status FROM artifacts WHERE id = ?1",
+            [&artifact_ids[0]],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(artifact_status, "submitted");
+
+        // 12. Reject duplicate finalization.
+        assert!(finalize_successful_execution(
+            &mut conn,
+            &execution_id,
+            &result,
+            &processed,
+        ).is_err());
+
+        println!("\n===== EXECUTION FINALIZATION TEST =====");
+        println!("Execution status: {}", execution_status);
+        println!("Task status: {}", task_status);
+        println!("Artifact status: {}", artifact_status);
+
+        println!("\nPASS: Execution completed");
+        println!("PASS: Task transitioned to verifying");
+        println!("PASS: Artifact metadata registered");
+        println!("PASS: Duplicate finalization rejected");
+        println!("PASS: Atomic finalization verified");
+    }
+
+
+    #[test]
+    fn execution_failure_finalization_test() {
+        use crate::runtime::artifacts::{
+            write_artifacts,
+            discard_written_artifacts,
+        };
+
+        use crate::runtime::response::{
+            AgentResponse,
+            GeneratedArtifact,
+        };
+
+        let mut conn = database::init_db(Path::new(":memory:"))
+            .expect("Database initialization failed");
+
+        // 1. Prepare the objective and subtask.
+        conn.execute_batch(
+            "INSERT INTO tasks (id, title, task_type)
+         VALUES ('OBJ-001', 'Develop Calculator', 'objective');
+
+         INSERT INTO tasks (
+             id, title, task_type, parent_task_id,
+             assigned_agent_id, status
+         )
+         VALUES (
+             'TASK-001', 'Implement Calculator', 'subtask',
+             'OBJ-001', 'forge', 'assigned'
+         );"
+        ).unwrap();
+
+        // 2. Initialize the execution.
+        let (execution_id, _) = initialize_execution(
+            &mut conn,
+            "TASK-001",
+            "test-model",
+        ).unwrap();
+
+        // 3. Simulate generated artifacts.
+        let workspace = tempfile::tempdir().unwrap();
+
+        let response = AgentResponse {
+            summary: "Calculator generated".to_string(),
+            artifacts: vec![
+                GeneratedArtifact {
+                    filename: "calculator.py".to_string(),
+                    content: "def add(a, b):\n    return a + b\n"
+                        .to_string(),
+                }
+            ],
+            blockers: vec![],
+            recommendations: vec![],
+        };
+
+        let written = write_artifacts(
+            workspace.path(),
+            &execution_id,
+            &response,
+        ).unwrap();
+
+        assert!(written[0].path.is_file());
+
+        // Create an unrelated file that must remain untouched.
+        let unrelated_file = workspace.path().join("preserve.txt");
+
+        std::fs::write(
+            &unrelated_file,
+            "Preserve this file",
+        ).unwrap();
+
+        // 4. Simulate and persist an execution failure.
+        finalize_failed_execution(
+            &mut conn,
+            &execution_id,
+            "Simulated persistence failure",
+        ).expect("Failure finalization failed");
+
+        // 5. Verify execution status.
+        let execution: (String, String) = conn.query_row(
+            "SELECT status, error_message
+         FROM executions WHERE id = ?1",
+            [&execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+
+        assert_eq!(execution.0, "failed");
+        assert_eq!(execution.1, "Simulated persistence failure");
+
+        // 6. Verify task status.
+        let task_status: String = conn.query_row(
+            "SELECT status FROM tasks WHERE id = 'TASK-001'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        assert_eq!(task_status, "failed");
+
+        // 7. Clean up the unsuccessful artifacts.
+        discard_written_artifacts(
+            workspace.path(),
+            &execution_id,
+            &written,
+        ).expect("Artifact cleanup failed");
+
+        assert!(!written[0].path.exists());
+
+        assert!(
+            !workspace.path().join(&execution_id).exists()
+        );
+
+        // Verify unrelated files were preserved.
+        assert!(unrelated_file.is_file());
+
+        // 8. Reject repeated failure finalization.
+        assert!(finalize_failed_execution(
+            &mut conn,
+            &execution_id,
+            "Another failure",
+        ).is_err());
+
+        println!("\n===== FAILURE FINALIZATION TEST =====");
+
+        println!("PASS: Execution marked failed");
+        println!("PASS: Task marked failed");
+        println!("PASS: Failure diagnostics persisted");
+        println!("PASS: Unsuccessful artifacts removed");
+        println!("PASS: Unrelated files preserved");
+        println!("PASS: Duplicate finalization rejected");
+    }
+
+
 }

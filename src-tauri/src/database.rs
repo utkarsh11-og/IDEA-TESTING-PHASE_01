@@ -198,6 +198,101 @@ pub fn init_db(
          ON tasks(parent_task_id);"
     )?;
 
+    // ==========================================
+    // Execution lifecycle schema migration
+    // ==========================================
+
+    // Inspect existing execution table columns.
+    let mut execution_columns = conn.prepare(
+        "PRAGMA table_info(executions)"
+    )?;
+
+    let existing_execution_columns = execution_columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<String>, _>>()?;
+
+    drop(execution_columns);
+
+    // Record when an execution actually starts.
+    if !existing_execution_columns
+        .iter()
+        .any(|column| column == "started_at")
+    {
+        conn.execute_batch(
+            "ALTER TABLE executions
+         ADD COLUMN started_at TEXT;"
+        )?;
+    }
+
+    // Record when an execution terminates.
+    if !existing_execution_columns
+        .iter()
+        .any(|column| column == "completed_at")
+    {
+        conn.execute_batch(
+            "ALTER TABLE executions
+         ADD COLUMN completed_at TEXT;"
+        )?;
+    }
+
+    // Store execution failure diagnostics.
+    if !existing_execution_columns
+        .iter()
+        .any(|column| column == "error_message")
+    {
+        conn.execute_batch(
+            "ALTER TABLE executions
+         ADD COLUMN error_message TEXT;"
+        )?;
+    }
+
+
+    // Artifact metadata schema migration.
+    let mut artifact_columns = conn.prepare(
+        "PRAGMA table_info(artifacts)"
+    )?;
+
+    let existing_artifact_columns = artifact_columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<String>, _>>()?;
+
+    drop(artifact_columns);
+
+    // Associate artifacts with their originating execution.
+    if !existing_artifact_columns
+        .iter()
+        .any(|column| column == "execution_id")
+    {
+        conn.execute_batch(
+            "ALTER TABLE artifacts
+         ADD COLUMN execution_id TEXT
+         REFERENCES executions(id);"
+        )?;
+    }
+
+    // Store generated file sizes.
+    if !existing_artifact_columns
+        .iter()
+        .any(|column| column == "size_bytes")
+    {
+        conn.execute_batch(
+            "ALTER TABLE artifacts
+         ADD COLUMN size_bytes INTEGER
+         CHECK(size_bytes >= 0);"
+        )?;
+    }
+
+    // Improve execution-based artifact retrieval.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_artifacts_execution
+     ON artifacts(execution_id);
+
+     CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_execution_filename
+     ON artifacts(execution_id, name COLLATE NOCASE)
+     WHERE execution_id IS NOT NULL;"
+    )?;
+
 
     Ok(conn)
 }
+

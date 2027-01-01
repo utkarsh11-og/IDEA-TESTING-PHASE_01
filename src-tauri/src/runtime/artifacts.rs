@@ -127,31 +127,111 @@ pub fn write_artifacts(
             format!("Execution directory creation failed: {}", e)
         })?;
 
-    let mut written = Vec::new();
+    // Write artifacts and capture any filesystem failure.
+    let write_result = (|| -> Result<Vec<WrittenArtifact>, String> {
 
-    // 5. Write generated artifacts.
-    for artifact in &response.artifacts {
+        let mut written = Vec::new();
 
-        let path = execution_dir.join(&artifact.filename);
+        for artifact in &response.artifacts {
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
+            let path = execution_dir.join(&artifact.filename);
 
-        file.write_all(artifact.content.as_bytes())
-            .map_err(|e| e.to_string())?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| error.to_string())?;
 
-        written.push(WrittenArtifact {
-            filename: artifact.filename.clone(),
-            path,
-            size_bytes: artifact.content.len(),
-        });
+            file.write_all(artifact.content.as_bytes())
+                .map_err(|error| error.to_string())?;
+
+            written.push(WrittenArtifact {
+                filename: artifact.filename.clone(),
+                path,
+                size_bytes: artifact.content.len(),
+            });
+        }
+
+        Ok(written)
+    })();
+
+    // Remove partially written files if writing fails.
+    // This directory was created exclusively by this invocation.
+    match write_result {
+        Ok(written) => Ok(written),
+
+        Err(error) => {
+            if let Err(cleanup_error) =
+                fs::remove_dir_all(&execution_dir)
+            {
+                return Err(format!(
+                    "Artifact writing failed: {error}; \
+                 cleanup also failed: {cleanup_error}"
+                ));
+            }
+
+            Err(error)
+        }
+    }
+}
+
+
+/// Remove files belonging to an unsuccessful execution.
+///
+/// Only call this for artifacts created by the current execution,
+/// after its failure has been durably recorded.
+pub fn discard_written_artifacts(
+    workspace: &Path,
+    execution_id: &str,
+    artifacts: &[WrittenArtifact],
+) -> Result<(), String> {
+
+    // Validate the runtime-generated execution ID.
+    if execution_id.len() != 32
+        || !execution_id.bytes().all(|byte| {
+        byte.is_ascii_hexdigit()
+    })
+    {
+        return Err("Invalid execution ID".to_string());
     }
 
-    Ok(written)
+    if !workspace.is_absolute() {
+        return Err("Workspace must be absolute".to_string());
+    }
+
+    if artifacts.is_empty() {
+        return Ok(());
+    }
+
+    let execution_dir = workspace.join(execution_id);
+
+    // Ensure every artifact belongs to this execution.
+    for artifact in artifacts {
+        if !validate_filename(&artifact.filename)
+            || artifact.path != execution_dir.join(&artifact.filename)
+        {
+            return Err(
+                "Artifact ownership validation failed".to_string()
+            );
+        }
+    }
+
+    // Remove only this execution's directory.
+    match fs::remove_dir_all(&execution_dir) {
+        Ok(()) => Ok(()),
+
+        Err(error)
+        if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+
+        Err(error) => {
+            Err(format!("Artifact cleanup failed: {error}"))
+        }
+    }
 }
+
 
 
 #[cfg(test)]
