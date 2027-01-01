@@ -12,48 +12,132 @@ pub struct GeminiResponse {
     pub thinking_tokens: Option<u64>,
     pub latency_ms: u64,
 }
+    /// Validated Gemini provider configuration.
+    pub struct GeminiConfig {
+    api_key: String,
+    model_id: String,
+}
 
-pub async fn generate_content(
-    prompt: &str,
-) -> Result<GeminiResponse, String> {
-
-    // 1. Load environment configuration.
-    dotenvy::dotenv().ok();
-
-    #[cfg(debug_assertions)]
-    {
-        let env_path = std::path::Path::new(
-            env!("CARGO_MANIFEST_DIR")
-        ).join(".env");
-
-        dotenvy::from_path(env_path).ok();
+impl GeminiConfig {
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 
-    let api_key = env::var("GEMINI_API_KEY")
-        .map_err(|_| "GEMINI_API_KEY is missing".to_string())?;
+    fn new(
+        api_key: String,
+        configured_model: String,
+    ) -> Result<Self, String> {
 
-    let configured_model = env::var("GEMINI_MODEL")
-        .map_err(|_| "GEMINI_MODEL is missing".to_string())?;
+        let model_id = configured_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_string();
 
-    let model_id = configured_model
-        .trim()
-        .trim_start_matches("models/")
-        .to_string();
+        if api_key.trim().is_empty() {
+            return Err("Gemini API key is empty".to_string());
+        }
 
-    if api_key.trim().is_empty() {
-        return Err("Gemini API key is empty".to_string());
-    }
-
-    if model_id.is_empty()
-        || !model_id.chars().all(|c| {
+        if model_id.is_empty()
+            || !model_id.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || c == '-'
                 || c == '_'
                 || c == '.'
         })
-    {
-        return Err("Invalid Gemini model ID".to_string());
+        {
+            return Err("Invalid Gemini model ID".to_string());
+        }
+
+        Ok(Self {
+            api_key,
+            model_id,
+        })
     }
+}
+
+/// Read configuration without modifying process environment variables.
+pub fn load_config() -> Result<GeminiConfig, String> {
+
+    // Environment variables take priority.
+    let mut api_key = env::var("GEMINI_API_KEY").ok();
+    let mut model = env::var("GEMINI_MODEL").ok();
+
+    // Read the nearest .env file if configuration is missing.
+    if api_key.is_none() || model.is_none() {
+        if let Ok(entries) = dotenvy::dotenv_iter() {
+            for entry in entries {
+                let (key, value) = entry.map_err(|_| {
+                    "Invalid .env configuration".to_string()
+                })?;
+
+                match key.as_str() {
+                    "GEMINI_API_KEY" if api_key.is_none() => {
+                        api_key = Some(value);
+                    }
+                    "GEMINI_MODEL" if model.is_none() => {
+                        model = Some(value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Preserve the existing development configuration fallback.
+    #[cfg(debug_assertions)]
+    {
+        if api_key.is_none() || model.is_none() {
+            let env_path = std::path::Path::new(
+                env!("CARGO_MANIFEST_DIR")
+            ).join(".env");
+
+            if let Ok(entries) = dotenvy::from_path_iter(env_path) {
+                for entry in entries {
+                    let (key, value) = entry.map_err(|_| {
+                        "Invalid development .env configuration"
+                            .to_string()
+                    })?;
+
+                    match key.as_str() {
+                        "GEMINI_API_KEY" if api_key.is_none() => {
+                            api_key = Some(value);
+                        }
+                        "GEMINI_MODEL" if model.is_none() => {
+                            model = Some(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    GeminiConfig::new(
+        api_key.ok_or("GEMINI_API_KEY is missing")?,
+        model.ok_or("GEMINI_MODEL is missing")?,
+    )
+}
+
+/// Backward-compatible entry point.
+pub async fn generate_content(
+    prompt: &str,
+) -> Result<GeminiResponse, String> {
+    let config = load_config()?;
+
+    generate_content_with_config(
+        prompt,
+        &config,
+    ).await
+}
+
+/// Execute a request using an already validated configuration.
+pub async fn generate_content_with_config(
+    prompt: &str,
+    config: &GeminiConfig,
+) -> Result<GeminiResponse, String> {
+
+    let api_key = &config.api_key;
+    let model_id = config.model_id.clone();
 
     if prompt.trim().is_empty() {
         return Err("Prompt cannot be empty".to_string());
@@ -224,5 +308,42 @@ mod tests {
             }
         }
     }
+
+
+    #[test]
+    fn gemini_configuration_test() {
+
+        // Verify valid configuration.
+        let config = GeminiConfig::new(
+            "test-api-key".to_string(),
+            "models/test-model".to_string(),
+        ).expect("Configuration validation failed");
+
+        assert_eq!(config.model_id(), "test-model");
+
+        // Reject empty API credentials.
+        assert!(GeminiConfig::new(
+            "".to_string(),
+            "test-model".to_string(),
+        ).is_err());
+
+        // Reject empty model identification.
+        assert!(GeminiConfig::new(
+            "test-api-key".to_string(),
+            "".to_string(),
+        ).is_err());
+
+        // Reject unsafe model identification.
+        assert!(GeminiConfig::new(
+            "test-api-key".to_string(),
+            "../invalid-model".to_string(),
+        ).is_err());
+
+        println!("PASS: Valid configuration accepted");
+        println!("PASS: Model identifier normalized");
+        println!("PASS: Empty credentials rejected");
+        println!("PASS: Invalid model identifiers rejected");
+    }
+
 }
 

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import reactLogo from "./assets/react.svg";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
@@ -33,6 +33,17 @@ interface TaskDependency {
 
 
 
+interface AgentTaskExecutionOutput {
+  execution_id: string;
+  task_id: string;
+  agent_id: string;
+  model_id: string;
+  summary: string;
+  artifact_ids: string[];
+  recommendations: string[];
+  task_status: string;
+}
+
 function getAllowedNextStatuses(status: string): string[] {
   switch (status) {
     case "created":
@@ -42,13 +53,13 @@ function getAllowedNextStatuses(status: string): string[] {
       return ["assigned", "cancelled", "failed"];
 
     case "assigned":
-      return ["running", "cancelled", "failed"];
+      return ["cancelled", "failed"];
 
     case "running":
-      return ["verifying", "failed", "cancelled"];
+      return [];
 
     case "verifying":
-      return ["completed", "running", "failed"];
+      return ["completed", "failed"];
 
     case "failed":
       return ["assigned", "cancelled"];
@@ -86,6 +97,17 @@ function App() {
   const [selectedStatuses, setSelectedStatuses] = useState<Record<string, string>>({});
   const [statusError, setStatusError] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
+
+  const activeExecutionRef = useRef<string | null>(null);
+
+  const [executingTaskId, setExecutingTaskId] =
+    useState<string | null>(null);
+
+  const [executionResults, setExecutionResults] =
+    useState<Record<string, AgentTaskExecutionOutput | undefined>>({});
+
+  const [executionErrors, setExecutionErrors] =
+    useState<Record<string, string>>({});
 
 
 
@@ -331,6 +353,54 @@ async function checkTaskColumns() {
 
 
 
+  async function executeTask(taskId: string) {
+    if (activeExecutionRef.current !== null) {
+      return;
+    }
+
+    activeExecutionRef.current = taskId;
+    setExecutingTaskId(taskId);
+
+    setExecutionErrors((current) => ({
+      ...current,
+      [taskId]: "",
+    }));
+
+    setExecutionResults((current) => ({
+      ...current,
+      [taskId]: undefined,
+    }));
+
+    try {
+      const result = await invoke<AgentTaskExecutionOutput>(
+        "execute_agent_task",
+        { taskId }
+      );
+
+      setExecutionResults((current) => ({
+        ...current,
+        [taskId]: result,
+      }));
+
+    } catch (error) {
+      setExecutionErrors((current) => ({
+        ...current,
+        [taskId]: String(error),
+      }));
+
+    } finally {
+      await loadTasks();
+
+      setSelectedStatuses((current) => ({
+        ...current,
+        [taskId]: "",
+      }));
+
+      activeExecutionRef.current = null;
+      setExecutingTaskId(null);
+    }
+  }
+
   return (
     <main className="container">
       <h1>Welcome to Tauri + React</h1>
@@ -348,13 +418,7 @@ async function checkTaskColumns() {
       </div>
       <p>Click on the Tauri, Vite, and React logos to learn more.</p>
 
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
+
 
         <section>
   <h2>IDEA Agent Registry</h2>
@@ -522,6 +586,10 @@ async function checkTaskColumns() {
 
 
 
+<fieldset
+  disabled={executingTaskId !== null}
+  style={{ border: "none", padding: 0, margin: 0, minWidth: 0 }}
+>
 {tasks.map((task) => (
   <div key={task.id}>
     <h3>{task.title}</h3>
@@ -541,6 +609,72 @@ async function checkTaskColumns() {
         )?.name ?? task.assigned_agent_id ?? "Unassigned"
       }
     </p>
+
+    {task.task_type === "subtask" && (
+      <div aria-busy={executingTaskId === task.id}>
+        <h4>Agent Runtime</h4>
+
+        <button
+          type="button"
+          onClick={() => executeTask(task.id)}
+          disabled={
+            task.status !== "assigned" ||
+            !task.assigned_agent_id ||
+            executingTaskId !== null
+          }
+        >
+          {executingTaskId === task.id
+            ? "Executing..."
+            : "Execute Task"}
+        </button>
+
+        {executingTaskId === task.id && (
+          <p role="status">
+            Agent execution in progress. Please wait.
+          </p>
+        )}
+
+        {executionErrors[task.id] && (
+          <p role="alert" style={{ color: "red" }}>
+            {executionErrors[task.id]}
+          </p>
+        )}
+
+        {executionResults[task.id] && (
+          <div>
+            <h4>Execution Result</h4>
+
+            <p>
+              Execution ID: {executionResults[task.id]?.execution_id}
+            </p>
+
+            <p>
+              Model: {executionResults[task.id]?.model_id}
+            </p>
+
+            <p>
+              Summary: {executionResults[task.id]?.summary}
+            </p>
+
+            <p>
+              Artifacts generated: {
+                executionResults[task.id]?.artifact_ids.length
+              }
+            </p>
+
+            <p>
+              Task status: {executionResults[task.id]?.task_status}
+            </p>
+
+            {executionResults[task.id]?.recommendations.map(
+              (recommendation, index) => (
+                <p key={index}>{recommendation}</p>
+              )
+            )}
+          </div>
+        )}
+      </div>
+    )}
 
     {task.task_type === "subtask" && (
       <div>
@@ -573,7 +707,11 @@ async function checkTaskColumns() {
 
   <button
     onClick={() => updateTaskStatus(task.id)}
-    disabled={!selectedStatuses[task.id]}
+    disabled={
+      !getAllowedNextStatuses(task.status).includes(
+        selectedStatuses[task.id] ?? ""
+      )
+    }
   >
     Update Status
   </button>
@@ -687,6 +825,8 @@ async function checkTaskColumns() {
 ))}
 
 
+</fieldset>
+
   <p>Total tasks: {tasks.length}</p>
 </section>
 
@@ -697,6 +837,13 @@ async function checkTaskColumns() {
     <p>Database connected successfully!</p>
   )}
 </section>
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          greet();
+        }}
+      >
         <input
           id="greet-input"
           onChange={(e) => setName(e.currentTarget.value)}
