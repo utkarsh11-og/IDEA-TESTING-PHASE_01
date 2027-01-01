@@ -77,8 +77,8 @@ function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [tasksError, setTasksError] = useState("");
   const [selectedAgents, setSelectedAgents] = useState<Record<string, string>>({});
-  const [assignmentError, setAssignmentError] = useState("");
-  const [assignmentMessage, setAssignmentMessage] = useState("");
+  const [, setAssignmentError] = useState("");
+  const [, setAssignmentMessage] = useState("");
   const [dependencies, setDependencies] = useState<TaskDependency[]>([]);
   const [selectedDependencies, setSelectedDependencies] = useState<Record<string, string>>({});
   const [dependencyError, setDependencyError] = useState("");

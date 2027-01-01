@@ -35,3 +35,7 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+temp-file = "0.2.0"
+tempfile = "3.27.0"

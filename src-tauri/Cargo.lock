@@ -1889,6 +1889,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
+ "temp-file",
+ "tempfile",
 ]
 
 [[package]]
@@ -4389,6 +4391,12 @@ dependencies = [
  "embed-resource",
  "toml 1.2.2+spec-1.1.0",
 ]
+
+[[package]]
+name = "temp-file"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e08eac0f10a143ffa8883ff5964642eef36d867436cc389812c32790c778105f"
 
 [[package]]
 name = "tempfile"

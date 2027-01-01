@@ -81,7 +81,7 @@ pub async fn generate_content(
 
     // 4. Create the HTTP client.
     let client = Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(240))
         .build()
         .map_err(|_| "Failed to initialize HTTP client".to_string())?;
 
