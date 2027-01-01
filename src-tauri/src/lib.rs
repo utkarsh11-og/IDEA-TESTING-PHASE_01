@@ -5,6 +5,8 @@ mod orchestrator;
 
 mod scheduler;
 
+mod verification;
+
 
 use std::path::Path;
 use providers::gemini::load_config;
@@ -650,15 +652,28 @@ fn record_runtime_failure(
     workspace: &Path,
     error_message: &str,
     artifacts: &[WrittenArtifact],
+    processed: Option<&runtime::executor::ProcessedAgentResult>,
 ) -> String {
-
     // Persist the failure before removing physical files.
     let persistence_result = match db.lock() {
-        Ok(mut connection) => finalize_failed_execution(
-            &mut connection,
-            execution_id,
-            error_message,
-        ),
+        Ok(mut connection) => {
+            match processed {
+                Some(processed) => {
+                    runtime::executor::finalize_failed_execution_with_response(
+                        &mut connection,
+                        execution_id,
+                        error_message,
+                        Some(&processed.response),
+                    )
+                }
+
+                None => finalize_failed_execution(
+                    &mut connection,
+                    execution_id,
+                    error_message,
+                ),
+            }
+        }
 
         Err(_) => Err(
             "Database lock unavailable".to_string()
@@ -668,11 +683,11 @@ fn record_runtime_failure(
     if let Err(error) = persistence_result {
         return format!(
             "Execution {execution_id} requires recovery: \
-             {error_message}; persistence error: {error}"
+            {error_message}; persistence error: {error}"
         );
     }
 
-    // The database lock has now been released.
+    // Database lock released before filesystem cleanup.
     if let Err(error) = discard_written_artifacts(
         workspace,
         execution_id,
@@ -680,7 +695,7 @@ fn record_runtime_failure(
     ) {
         return format!(
             "Execution {execution_id} failed: \
-             {error_message}; cleanup error: {error}"
+            {error_message}; cleanup error: {error}"
         );
     }
 
@@ -700,17 +715,19 @@ async fn execute_agent_task(
     // 1. Load provider configuration.
     let config = load_config()?;
 
-    // 2. Determine the application-controlled artifact workspace.
+    // 2. Determine artifact workspace.
     let workspace = app.path()
         .app_data_dir()
         .map_err(|error| error.to_string())?
         .join("artifacts");
 
     if !workspace.is_absolute() {
-        return Err("Invalid artifact workspace".to_string());
+        return Err(
+            "Invalid artifact workspace".to_string()
+        );
     }
 
-    // 3. Initialize the execution inside a short database lock.
+    // 3. Initialize execution.
     let (execution_id, prepared) = {
         let mut connection = db.lock()
             .map_err(|_| {
@@ -725,14 +742,11 @@ async fn execute_agent_task(
         )?
     };
 
-    // Database lock released before the asynchronous API request.
-
     // 4. Execute the assigned agent.
     let result = match execute_prepared_task_with_config(
         prepared,
         &config,
     ).await {
-
         Ok(result) => result,
 
         Err(error) => {
@@ -742,17 +756,17 @@ async fn execute_agent_task(
                 &workspace,
                 &error,
                 &[],
+                None,
             ));
         }
     };
 
-    // 5. Process the structured response and generate artifacts.
+    // 5. Process the structured response.
     let processed = match process_execution_result(
         &result,
         &workspace,
         &execution_id,
     ) {
-
         Ok(processed) => processed,
 
         Err(error) => {
@@ -769,11 +783,12 @@ async fn execute_agent_task(
                 &workspace,
                 &message,
                 &[],
+                None,
             ));
         }
     };
 
-    // 6. Handle unresolved blockers.
+    // 6. Persist unresolved blockers.
     if !processed.response.blockers.is_empty() {
         return Err(record_runtime_failure(
             db.inner(),
@@ -781,18 +796,21 @@ async fn execute_agent_task(
             &workspace,
             "Agent reported unresolved blockers",
             &processed.artifacts,
+            Some(&processed),
         ));
     }
 
     // 7. Atomically finalize successful execution.
     let finalization = {
         match db.lock() {
-            Ok(mut connection) => finalize_successful_execution(
-                &mut connection,
-                &execution_id,
-                &result,
-                &processed,
-            ),
+            Ok(mut connection) => {
+                finalize_successful_execution(
+                    &mut connection,
+                    &execution_id,
+                    &result,
+                    &processed,
+                )
+            }
 
             Err(_) => Err(
                 "Database lock unavailable".to_string()
@@ -800,18 +818,22 @@ async fn execute_agent_task(
         }
     };
 
-    // The finalization database lock has been released.
-
     let artifact_ids = match finalization {
         Ok(ids) => ids,
 
-        Err(_) => {
+        Err(error) => {
+            let message = format!(
+                "Execution finalization failed: {}",
+                error
+            );
+
             return Err(record_runtime_failure(
                 db.inner(),
                 &execution_id,
                 &workspace,
-                "Execution finalization failed",
+                &message,
                 &processed.artifacts,
+                None,
             ));
         }
     };
@@ -828,6 +850,8 @@ async fn execute_agent_task(
         task_status: "verifying".to_string(),
     })
 }
+
+
 #[tauri::command]
 async fn plan_objective(
     task_id: String,
@@ -973,6 +997,50 @@ async fn run_objective(
 
 
 
+#[tauri::command]
+async fn verify_objective(
+    task_id: String,
+    app: tauri::AppHandle,
+    db: State<'_, Mutex<Connection>>,
+) -> Result<verification::ReviewOutcome, String> {
+
+    let workspace = app.path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("artifacts");
+
+    // 1. Load the verification snapshot.
+    let input = {
+        let conn = db.lock().map_err(|_| {
+            "Database lock unavailable".to_string()
+        })?;
+
+        verification::load_review_input(
+            &conn,
+            &task_id,
+            &workspace,
+        )?
+    };
+
+    // 2. Request Master review without holding the database lock.
+    let review = verification::generate_review(
+        &input
+    ).await?;
+
+    // 3. Validate and persist the review decisions.
+    let mut conn = db.lock().map_err(|_| {
+        "Database lock unavailable".to_string()
+    })?;
+
+    verification::persist_review(
+        &mut conn,
+        &input,
+        &review,
+        &workspace,
+    )
+}
+
+
 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1015,6 +1083,7 @@ pub fn run() {
             execute_agent_task,
             plan_objective,
             run_objective,
+            verify_objective,
         ])
 
         .run(tauri::generate_context!())
