@@ -197,7 +197,56 @@ async function loadTasks() {
   }
 }
 
+  async function runObjective(taskId: string) {
+    if (activeExecutionRef.current !== null) {
+      return;
+    }
 
+    activeExecutionRef.current = taskId;
+    setExecutingTaskId(taskId);
+
+    setStatusMessage(
+        "Master is automatically executing the objective..."
+    );
+
+    try {
+      const results = await invoke<AgentTaskExecutionOutput[]>(
+          "run_objective",
+          { taskId }
+      );
+
+      setExecutionResults((current) => {
+        const updated = { ...current };
+
+        for (const result of results) {
+          updated[result.task_id] = {
+            ...result,
+            task_status: "completed",
+          };
+        }
+
+        return updated;
+      });
+
+      setStatusMessage(
+          `${results.length} subtasks executed successfully. ` +
+          "Objective awaiting final verification."
+      );
+
+    } catch (error) {
+      setStatusMessage(
+          `Objective execution failed: ${String(error)}`
+      );
+
+    } finally {
+      try {
+        await loadTasks();
+      } finally {
+        activeExecutionRef.current = null;
+        setExecutingTaskId(null);
+      }
+    }
+  }
 
 async function assignTask(taskId: string) {
   const agentId = selectedAgents[taskId];
@@ -349,7 +398,44 @@ async function checkTaskColumns() {
   }
 }
 
+  async function generateExecutionPlan(taskId: string) {
+    // Reuse the existing execution guard.
+    if (activeExecutionRef.current !== null) {
+      return;
+    }
 
+    activeExecutionRef.current = taskId;
+    setExecutingTaskId(taskId);
+    setStatusMessage("Master is generating an execution plan...");
+
+    try {
+      const result = await invoke<
+          {
+            key: string;
+            task_id: string;
+            agent_id: string;
+          }[]
+      >(
+          "plan_objective",
+          { taskId }
+      );
+
+      setStatusMessage(
+          `Master successfully created ${result.length} subtasks.`
+      );
+
+    } catch (error) {
+      setStatusMessage(`Master planning failed: ${String(error)}`);
+
+    } finally {
+      try {
+        await loadTasks();
+      } finally {
+        activeExecutionRef.current = null;
+        setExecutingTaskId(null);
+      }
+    }
+  }
 
 
 
@@ -609,10 +695,56 @@ async function checkTaskColumns() {
         )?.name ?? task.assigned_agent_id ?? "Unassigned"
       }
     </p>
+    {task.task_type === "objective" && (
+        <div aria-busy={executingTaskId === task.id}>
+          <h4>Master Orchestrator</h4>
+
+          <button
+              type="button"
+              onClick={() => generateExecutionPlan(task.id)}
+              disabled={
+                  task.status !== "created" ||
+                  executingTaskId !== null ||
+                  tasks.some(
+                      (item) => item.parent_task_id === task.id
+                  )
+              }
+          >
+            {executingTaskId === task.id
+                ? "Generating Plan..."
+                : "Generate Execution Plan"}
+          </button>
+
+          <button
+              type="button"
+              onClick={() => runObjective(task.id)}
+              disabled={
+                  (task.status !== "analyzed" &&
+                      task.status !== "failed") ||
+                  executingTaskId !== null
+              }
+          >
+            {executingTaskId === task.id
+                ? "Running Objective..."
+                : task.status === "failed"
+                    ? "Retry Objective"
+                    : "Run Objective"}
+          </button>
+
+          {executingTaskId === task.id && (
+              <p role="status">
+                {task.status === "created"
+  ? "Master is generating the execution plan."
+  : "Master is coordinating agent execution. Please wait."}
+              </p>
+          )}
+        </div>
+    )}
 
     {task.task_type === "subtask" && (
       <div aria-busy={executingTaskId === task.id}>
         <h4>Agent Runtime</h4>
+
 
         <button
           type="button"
@@ -715,6 +847,7 @@ async function checkTaskColumns() {
   >
     Update Status
   </button>
+
 </div>
 
 

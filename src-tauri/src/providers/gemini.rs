@@ -131,9 +131,36 @@ pub async fn generate_content(
 }
 
 /// Execute a request using an already validated configuration.
+/// Generate a normal text response.
 pub async fn generate_content_with_config(
     prompt: &str,
     config: &GeminiConfig,
+) -> Result<GeminiResponse, String> {
+    generate_content_inner(
+        prompt,
+        config,
+        None,
+    ).await
+}
+
+/// Generate a structured JSON response.
+pub async fn generate_json_content_with_config(
+    prompt: &str,
+    config: &GeminiConfig,
+    schema: Value,
+) -> Result<GeminiResponse, String> {
+    generate_content_inner(
+        prompt,
+        config,
+        Some(schema),
+    ).await
+}
+
+/// Shared Gemini request implementation.
+async fn generate_content_inner(
+    prompt: &str,
+    config: &GeminiConfig,
+    response_schema: Option<Value>,
 ) -> Result<GeminiResponse, String> {
 
     let api_key = &config.api_key;
@@ -150,18 +177,26 @@ pub async fn generate_content_with_config(
     );
 
     // 3. Prepare the request body.
-    let request_body = json!({
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "text": prompt
-                    }
-                ]
-            }
-        ]
+    let mut request_body = json!({
+    "contents": [
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "text": prompt
+                }
+            ]
+        }
+    ]
+});
+
+    // Enable structured output when a schema is supplied.
+    if let Some(schema) = response_schema {
+        request_body["generationConfig"] = json!({
+        "responseMimeType": "application/json",
+        "responseJsonSchema": schema
     });
+    }
 
     // 4. Create the HTTP client.
     let client = Client::builder()
