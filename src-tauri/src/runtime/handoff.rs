@@ -85,6 +85,25 @@ pub fn load_prerequisite_artifacts(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
 
+    read_artifact_records(records, workspace)
+}
+
+type ArtifactRecord = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+);
+
+fn read_artifact_records(
+    records: Vec<ArtifactRecord>,
+    workspace: &Path,
+) -> Result<Vec<PrerequisiteArtifact>, String> {
+
+
     if records.len() > MAX_INPUT_ARTIFACTS {
         return Err("Too many prerequisite artifacts".to_string());
     }
@@ -193,6 +212,68 @@ pub fn load_prerequisite_artifacts(
 
     Ok(artifacts)
 }
+
+
+/// Retrieve the latest deliverables belonging to an objective.
+pub fn load_objective_artifacts(
+    conn: &Connection,
+    objective_id: &str,
+    workspace: &Path,
+) -> Result<Vec<PrerequisiteArtifact>, String> {
+
+    let mut statement = conn.prepare(
+        "SELECT
+            a.id,
+            t.id,
+            t.title,
+            a.name,
+            a.version,
+            a.file_path,
+            e.id
+         FROM tasks t
+         JOIN executions e ON e.task_id = t.id
+         JOIN artifacts a
+            ON a.execution_id = e.id
+            AND a.task_id = t.id
+         WHERE t.parent_task_id = ?1
+           AND t.task_type = 'subtask'
+           AND t.status = 'completed'
+           AND e.status = 'completed'
+           AND e.id = (
+               SELECT id FROM executions
+               WHERE task_id = t.id
+               ORDER BY rowid DESC
+               LIMIT 1
+           )
+           AND a.status IN (
+               'submitted', 'under_review', 'approved'
+           )
+         ORDER BY t.id, a.name, a.id
+         LIMIT 33"
+    ).map_err(|error| error.to_string())?;
+
+    let records = statement.query_map(
+        [objective_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        },
+    )
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+
+    read_artifact_records(records, workspace)
+}
+
+
 
 #[cfg(test)]
 mod tests {

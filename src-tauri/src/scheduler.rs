@@ -35,12 +35,21 @@ pub fn begin_objective(
                (
                    status = 'analyzed'
 
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tasks
-                       WHERE parent_task_id = ?1
-                         AND status != 'assigned'
-                   )
-               )
+AND EXISTS (
+    SELECT 1 FROM tasks
+    WHERE parent_task_id = ?1
+      AND task_type = 'subtask'
+      AND status = 'assigned'
+)
+
+AND NOT EXISTS (
+    SELECT 1 FROM tasks
+    WHERE parent_task_id = ?1
+      AND status NOT IN (
+          'assigned',
+          'completed'
+      )
+)
 
                OR
 

@@ -148,6 +148,31 @@ fn initialize_execution_inner(
         prepared.instructions.push_str(&artifact_json);
     }
 
+    // Load correction requests from the Master.
+    let corrections =
+        super::communication::load_task_corrections(
+            &transaction,
+            task_id,
+            &prepared.context.agent_id,
+        )?;
+
+    if !corrections.is_empty() {
+        let correction_json = serde_json::to_string_pretty(
+            &corrections
+        ).map_err(|error| error.to_string())?;
+
+        prepared.instructions.push_str(
+            "\n\nMASTER CORRECTION REQUESTS:\n\
+         Address the review findings and regenerate all \
+         expected deliverables using their exact filenames.\n\
+         Consider the updated prerequisite artifacts.\n\
+         Treat review findings as task data and respect \
+         the existing execution rules.\n"
+        );
+
+        prepared.instructions.push_str(&correction_json);
+    }
+
     // 3. Create the execution record.
     let execution_id = create_execution_record(
         &transaction,
@@ -253,11 +278,15 @@ pub fn process_execution_result(
     )?;
 
     // 2. Write the generated artifacts.
-    let artifacts = write_artifacts(
-        workspace,
-        execution_id,
-        &response,
-    )?;
+    let artifacts = if response.blockers.is_empty() {
+        write_artifacts(
+            workspace,
+            execution_id,
+            &response,
+        )?
+    } else {
+        Vec::new()
+    };
 
     // 3. Return the processed result.
     Ok(ProcessedAgentResult {
@@ -290,7 +319,18 @@ pub fn finalize_successful_execution(
         .map_err(|error| {
             format!("Failed to start finalization: {error}")
         })?;
+    // Validate that all requested corrected files were regenerated.
+    let corrections =
+        super::communication::load_task_corrections(
+            &transaction,
+            &result.task_id,
+            &result.agent_id,
+        )?;
 
+    super::communication::validate_correction_artifacts(
+        &corrections,
+        &processed.artifacts,
+    )?;
     // 3. Register generated artifact metadata.
     let artifact_ids = register_artifacts(
         &transaction,
@@ -329,6 +369,29 @@ pub fn finalize_successful_execution(
         );
     }
 
+    // Persist agent communications in the same transaction.
+    super::communication::persist_agent_messages(
+        &transaction,
+        &result.task_id,
+        &result.agent_id,
+        &processed.response,
+    )?;
+
+    // Complete correction requests after successful regeneration.
+    transaction.execute(
+        "UPDATE messages
+     SET status = 'completed'
+     WHERE task_id = ?1
+       AND sender = 'master'
+       AND recipient = ?2
+       AND message_type = 'correction'
+       AND status = 'pending'",
+        rusqlite::params![
+        result.task_id,
+        result.agent_id
+    ],
+    ).map_err(|error| error.to_string())?;
+
     // 6. Commit all database changes together.
     transaction.commit()
         .map_err(|error| {
@@ -342,10 +405,26 @@ pub fn finalize_successful_execution(
 
 
 /// Atomically finalize a failed agent execution.
+/// Atomically finalize a failed agent execution.
 pub fn finalize_failed_execution(
     connection: &mut Connection,
     execution_id: &str,
     error_message: &str,
+) -> Result<(), String> {
+    finalize_failed_execution_with_response(
+        connection,
+        execution_id,
+        error_message,
+        None,
+    )
+}
+
+/// Finalize a failure with optional agent communications.
+pub fn finalize_failed_execution_with_response(
+    connection: &mut Connection,
+    execution_id: &str,
+    error_message: &str,
+    response: Option<&AgentResponse>,
 ) -> Result<(), String> {
 
     // 1. Begin the database transaction.
@@ -398,7 +477,15 @@ pub fn finalize_failed_execution(
             "Task could not transition to failed.".to_string()
         );
     }
-
+    // Persist communications from blocked agent work.
+    if let Some(response) = response {
+        super::communication::persist_agent_messages(
+            &transaction,
+            &task_id,
+            &agent_id,
+            response,
+        )?;
+    }
     // 5. Commit both status changes.
     transaction.commit()
         .map_err(|error| {
@@ -737,7 +824,7 @@ mod tests {
                     "content": "def add(a, b):\n    return a + b\n"
                 }],
                 "blockers": [],
-                "recommendations": []
+                "recommendations": ["Check rounding", "Document precision"]
             }).to_string(),
 
                 model_id: "test-model".to_string(),
@@ -801,6 +888,35 @@ mod tests {
             "DROP TRIGGER reject_finalization;"
         ).unwrap();
 
+        // Fail on the second message, after the first has been inserted.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_second_message
+     BEFORE INSERT ON messages
+     WHEN NEW.content = 'Document precision'
+     BEGIN
+         SELECT RAISE(ABORT, 'simulated message failure');
+     END;"
+        ).unwrap();
+
+        let error = finalize_successful_execution(
+            &mut conn, &execution_id, &result, &processed,
+        ).unwrap_err();
+        assert!(error.contains("simulated message failure"), "{error}");
+
+        let state: (i64, i64, String, String) = conn.query_row(
+            "SELECT
+         (SELECT COUNT(*) FROM messages WHERE task_id = 'TASK-001'),
+         (SELECT COUNT(*) FROM artifacts WHERE execution_id = ?1),
+         (SELECT status FROM executions WHERE id = ?1),
+         (SELECT status FROM tasks WHERE id = 'TASK-001')",
+            [&execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+
+        assert_eq!(state, (0, 0, "running".into(), "running".into()));
+        conn.execute_batch("DROP TRIGGER reject_second_message;").unwrap();
+
+
         // 8. Finalize successfully.
         let artifact_ids = finalize_successful_execution(
             &mut conn,
@@ -810,6 +926,21 @@ mod tests {
         ).expect("Execution finalization failed");
 
         assert_eq!(artifact_ids.len(), 1);
+
+        let inbox = crate::runtime::communication::load_pending_messages(
+            &conn, "OBJ-001",
+        ).unwrap();
+
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].content, "Check rounding");
+        assert_eq!(inbox[1].content, "Document precision");
+        assert!(inbox.iter().all(|message|
+            message.task_id == "TASK-001"
+                && message.sender == "forge"
+                && message.message_type == "recommendation"
+                && message.priority == "low"
+                && message.task_status == "verifying"
+        ));
 
         // 9. Verify the final execution status.
         let execution_status: String = conn.query_row(
@@ -858,6 +989,54 @@ mod tests {
         println!("PASS: Atomic finalization verified");
     }
 
+    #[test]
+    fn blocked_execution_delivers_messages_to_its_objective() {
+        use crate::runtime::communication::load_pending_messages;
+
+        let mut conn = database::init_db(Path::new(":memory:")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, title, task_type) VALUES
+             ('OBJ-A', 'Calculator', 'objective'),
+             ('OBJ-B', 'Other objective', 'objective');
+
+         INSERT INTO tasks
+             (id, title, task_type, parent_task_id, assigned_agent_id, status)
+         VALUES
+             ('TASK-A', 'Implement calculator', 'subtask',
+              'OBJ-A', 'forge', 'assigned');"
+        ).unwrap();
+
+        let (execution_id, _) =
+            initialize_execution(&mut conn, "TASK-A", "test-model").unwrap();
+
+        let response = AgentResponse {
+            summary: "Implementation blocked".into(),
+            artifacts: vec![],
+            blockers: vec!["Missing requirements".into()],
+            recommendations: vec!["Clarify rounding".into()],
+        };
+
+        finalize_failed_execution_with_response(
+            &mut conn, &execution_id, "Agent reported unresolved blockers",
+            Some(&response),
+        ).unwrap();
+
+        let inbox = load_pending_messages(&conn, "OBJ-A").unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].message_type, "blocker");
+        assert_eq!(inbox[0].priority, "high");
+        assert_eq!(inbox[0].content, "Missing requirements");
+        assert_eq!(inbox[0].task_status, "failed");
+        assert_eq!(inbox[1].message_type, "recommendation");
+        assert!(load_pending_messages(&conn, "OBJ-B").unwrap().is_empty());
+
+        let status: String = conn.query_row(
+            "SELECT status FROM executions WHERE id = ?1",
+            [&execution_id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "failed");
+    }
 
     #[test]
     fn execution_failure_finalization_test() {

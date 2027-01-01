@@ -197,10 +197,56 @@ async function loadTasks() {
   }
 }
 
+  async function verifyObjective(taskId: string) {
+    if (activeExecutionRef.current !== null) {
+      return;
+    }
+
+    activeExecutionRef.current = taskId;
+    setExecutingTaskId(taskId);
+
+    setStatusMessage("Master is reviewing the objective...");
+
+    try {
+      const result = await invoke<{
+        objective_status: string;
+        approved_count: number;
+        rejected_count: number;
+        correction_tasks: string[];
+      }>("verify_objective", { taskId });
+
+      if (result.objective_status === "completed") {
+        setStatusMessage(
+            `Objective approved. ${result.approved_count} artifacts approved.`
+        );
+      } else {
+        setStatusMessage(
+            `Master requested corrections. ` +
+            `${result.rejected_count} artifacts rejected. ` +
+            `${result.correction_tasks.length} tasks requeued. ` +
+            `Click Run Objective to execute corrections.`
+        );
+      }
+    } catch (error) {
+      setStatusMessage(
+          `Verification failed: ${String(error)}`
+      );
+    } finally {
+      try {
+        await loadTasks();
+      } finally {
+        activeExecutionRef.current = null;
+        setExecutingTaskId(null);
+      }
+    }
+  }
+
   async function runObjective(taskId: string) {
     if (activeExecutionRef.current !== null) {
       return;
     }
+
+
 
     activeExecutionRef.current = taskId;
     setExecutingTaskId(taskId);
@@ -730,6 +776,18 @@ async function checkTaskColumns() {
                     ? "Retry Objective"
                     : "Run Objective"}
           </button>
+
+          <button
+              type="button"
+              onClick={() => verifyObjective(task.id)}
+              disabled={
+                  task.status !== "verifying" ||
+                  executingTaskId !== null
+              }
+          >
+            Verify Objective
+          </button>
+          
 
           {executingTaskId === task.id && (
               <p role="status">
