@@ -1,6 +1,11 @@
 mod database;
 mod providers;
 mod runtime;
+mod orchestrator;
+
+mod scheduler;
+
+
 use std::path::Path;
 use providers::gemini::load_config;
 use runtime::executor::{
@@ -712,10 +717,11 @@ async fn execute_agent_task(
                 "Database lock unavailable".to_string()
             })?;
 
-        initialize_execution(
+        runtime::executor::initialize_execution_with_workspace(
             &mut connection,
             &task_id,
             config.model_id(),
+            &workspace,
         )?
     };
 
@@ -749,12 +755,19 @@ async fn execute_agent_task(
 
         Ok(processed) => processed,
 
-        Err(_) => {
+        Err(error) => {
+            let message = format!(
+                "Agent response processing failed: {}",
+                error
+            );
+
+            eprintln!("[IDEA RUNTIME] {}", message);
+
             return Err(record_runtime_failure(
                 db.inner(),
                 &execution_id,
                 &workspace,
-                "Agent response processing failed",
+                &message,
                 &[],
             ));
         }
@@ -815,6 +828,148 @@ async fn execute_agent_task(
         task_status: "verifying".to_string(),
     })
 }
+#[tauri::command]
+async fn plan_objective(
+    task_id: String,
+    db: tauri::State<'_, std::sync::Mutex<rusqlite::Connection>>,
+) -> Result<Vec<orchestrator::PersistedSubtask>, String> {
+    // 1. Load the objective from SQLite.
+    let objective = {
+        let conn = db.lock()
+            .map_err(|_| "Database lock failed".to_string())?;
+
+        orchestrator::load_objective_for_planning(
+            &conn,
+            &task_id,
+        )?
+    };
+
+    // 2. Generate the execution plan without holding
+    // the database lock during the API request.
+    let plan = orchestrator::generate_objective_plan(
+        &objective.title,
+        objective.description.as_deref().unwrap_or(""),
+    ).await?;
+
+    // 3. Persist the complete execution plan.
+    let mut conn = db.lock()
+        .map_err(|_| "Database lock failed".to_string())?;
+
+    orchestrator::persist_objective_plan(
+        &mut conn,
+        &objective,
+        &plan,
+    )
+}
+
+#[tauri::command]
+async fn run_objective(
+    task_id: String,
+    app: tauri::AppHandle,
+    db: State<'_, Mutex<Connection>>,
+) -> Result<Vec<AgentTaskExecutionOutput>, String> {
+    // 1. Claim the objective.
+    {
+        let conn = db.lock()
+            .map_err(|_| "Database lock unavailable".to_string())?;
+
+        scheduler::begin_objective(&conn, &task_id)?;
+    }
+
+    // 2. Execute subtasks in dependency order.
+    let outcome: Result<Vec<AgentTaskExecutionOutput>, String> =
+        async {
+            let mut results = Vec::new();
+
+            loop {
+                let next_task = {
+                    let conn = db.lock()
+                        .map_err(|_| {
+                            "Database lock unavailable".to_string()
+                        })?;
+
+                    scheduler::next_ready_task(
+                        &conn,
+                        &task_id,
+                    )?
+                };
+
+                let Some(subtask_id) = next_task else {
+                    break;
+                };
+
+                // Prevent unbounded execution.
+                if results.len() >= 12 {
+                    return Err(
+                        "Objective execution limit exceeded".to_string()
+                    );
+                }
+
+                // Reuse the existing Agent Runtime.
+                let result = execute_agent_task(
+                    subtask_id.clone(),
+                    app.clone(),
+                    db.clone(),
+                ).await?;
+
+                // Release the completed deliverable for downstream use.
+                {
+                    let conn = db.lock()
+                        .map_err(|_| {
+                            "Database lock unavailable".to_string()
+                        })?;
+
+                    scheduler::release_subtask(
+                        &conn,
+                        &task_id,
+                        &subtask_id,
+                        &result.execution_id,
+                    )?;
+                }
+
+                results.push(result);
+            }
+
+            // 3. All planned subtasks have completed.
+            {
+                let conn = db.lock()
+                    .map_err(|_| {
+                        "Database lock unavailable".to_string()
+                    })?;
+
+                scheduler::finish_objective(
+                    &conn,
+                    &task_id,
+                )?;
+            }
+
+            Ok(results)
+        }.await;
+
+    // 4. Record objective failure when execution cannot continue.
+    match outcome {
+        Ok(results) => Ok(results),
+
+        Err(error) => {
+            let conn = db.lock()
+                .map_err(|_| {
+                    format!(
+                        "{}; database unavailable to record failure",
+                        error
+                    )
+                })?;
+
+            scheduler::fail_objective(
+                &conn,
+                &task_id,
+            ).map_err(|failure| {
+                format!("{}; {}", error, failure)
+            })?;
+
+            Err(error)
+        }
+    }
+}
 
 
 
@@ -858,6 +1013,8 @@ pub fn run() {
             add_task_dependency,
             get_task_dependencies,
             execute_agent_task,
+            plan_objective,
+            run_objective,
         ])
 
         .run(tauri::generate_context!())

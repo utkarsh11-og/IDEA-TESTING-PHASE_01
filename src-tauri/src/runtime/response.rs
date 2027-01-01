@@ -52,6 +52,53 @@ pub fn parse_agent_response(
     Ok(response)
 }
 
+/// JSON schema for structured agent generation.
+pub fn agent_response_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string"
+            },
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {
+                            "type": "string"
+                        },
+                        "content": {
+                            "type": "string"
+                        }
+                    },
+                    "required": [
+                        "filename",
+                        "content"
+                    ]
+                }
+            },
+            "blockers": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                }
+            },
+            "recommendations": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                }
+            }
+        },
+        "required": [
+            "summary",
+            "artifacts",
+            "blockers",
+            "recommendations"
+        ]
+    })
+}
 
 #[cfg(test)]
 mod tests {
