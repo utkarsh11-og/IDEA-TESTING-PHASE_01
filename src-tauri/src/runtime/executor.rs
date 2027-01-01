@@ -224,5 +224,64 @@ mod tests {
         );
 
         println!("\nPASS: Agent task execution verified");
+
+
+        // Verify integrated response processing.
+        let workspace = tempfile::tempdir()
+            .expect("Failed to create temporary workspace");
+
+        let processed = process_execution_result(
+            &result,
+            workspace.path(),
+            "execution-001",
+        ).expect("Execution result processing failed");
+
+        // Verify the structured response.
+        assert!(
+            processed.response.summary.contains("IDEA_RUNTIME_OK")
+        );
+
+        assert!(processed.response.blockers.is_empty());
+        assert_eq!(processed.response.artifacts.len(), 1);
+
+        // Verify generated artifact metadata.
+        assert_eq!(processed.artifacts.len(), 1);
+
+        let artifact = &processed.artifacts[0];
+
+        assert_eq!(artifact.filename, "requirements.md");
+        assert!(artifact.path.is_file());
+
+        // Verify the physical file content.
+        let content = std::fs::read_to_string(&artifact.path)
+            .expect("Failed to read generated artifact");
+
+        assert!(!content.trim().is_empty());
+
+        assert_eq!(
+            content,
+            processed.response.artifacts[0].content
+        );
+
+        assert_eq!(
+            artifact.size_bytes,
+            content.len()
+        );
+
+        // Display verification results.
+        println!("\n===== PROCESSED AGENT RESULT =====");
+
+        println!("Summary: {}", processed.response.summary);
+        println!("Artifact: {}", artifact.filename);
+        println!("Path: {:?}", artifact.path);
+        println!("Size: {} bytes", artifact.size_bytes);
+        println!("\nContent:\n{}", content);
+
+        println!("\nPASS: Structured response parsed");
+        println!("PASS: Physical artifact created");
+        println!("PASS: Artifact content verified");
+        println!("PASS: Artifact metadata verified");
+        println!("PASS: Integrated result processing verified");
+
     }
 }
